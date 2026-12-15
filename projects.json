@@ -1,0 +1,16 @@
+{
+  "projects": [
+    {
+      "alias": "backend",
+      "name": "Carmelo",
+      "repository": "https://github.com/MFeijo96/Carmelo",
+      "base_branch": "main"
+    },
+    {
+      "alias": "mobile",
+      "name": "Mobile",
+      "repository": null,
+      "base_branch": "main"
+    }
+  ]
+}
