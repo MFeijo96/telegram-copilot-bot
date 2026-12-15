@@ -86,6 +86,8 @@ O alias `mobile` aponta para o MeuCafofo (Expo). Fluxo:
 
 O PC e o servidor precisam ficar ligados; bibliotecas nativas novas exigem um novo build.
 
+Para o levantamento de paridade com o Carmelo, as pendências e as alternativas de atualização do mobile, consulte [PLANO_MOBILE.md](PLANO_MOBILE.md).
+
 ## Testes
 
 ```powershell
