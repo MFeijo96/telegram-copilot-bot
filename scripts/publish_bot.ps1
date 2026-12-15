@@ -76,7 +76,7 @@ try {
     Set-Location $repositoryRoot
 
     Write-PublishLog "Starting bot at commit $TargetCommit."
-    $code = 'import runpy,socket; original=socket.getaddrinfo; socket.getaddrinfo=lambda host,port,family=0,type=0,proto=0,flags=0: original(host,port,socket.AF_INET if str(host).lower()=="api.telegram.org" else family,type,proto,flags); runpy.run_module("telegram_copilot_bot.main",run_name="__main__")'
+    $code = 'import runpy,socket; original=socket.getaddrinfo; socket.getaddrinfo=lambda host,port,family=0,type=0,proto=0,flags=0: original(host,port,socket.AF_INET if isinstance(host,(str,bytes)) and host.lower() in ("api.telegram.org",b"api.telegram.org") else family,type,proto,flags); runpy.run_module("telegram_copilot_bot.main",run_name="__main__")'
     & $PythonExecutable -c $code >> $logPath 2>&1
     Write-PublishLog "Bot process exited with code $LASTEXITCODE."
 }

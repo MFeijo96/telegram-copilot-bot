@@ -1,8 +1,33 @@
 import subprocess
+import runpy
+import socket
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from telegram_copilot_bot.publish_service import BotPublishError, BotPublishService
+
+
+def test_restart_resolves_telegram_over_ipv4_for_string_and_bytes(monkeypatch):
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "publish_bot.ps1").read_text(
+        encoding="utf-8"
+    )
+    line = next(line.strip() for line in script.splitlines() if line.strip().startswith("$code = '"))
+    code = line[len("$code = '"):-1]
+    original = Mock()
+    monkeypatch.setattr(socket, "getaddrinfo", original)
+    monkeypatch.setattr(runpy, "run_module", Mock())
+
+    exec(code, {})
+    for host in ("API.Telegram.org", b"api.telegram.org", "example.com", None):
+        socket.getaddrinfo(host, 443, socket.AF_INET6)
+
+    assert [call.args[2] for call in original.call_args_list] == [
+        socket.AF_INET,
+        socket.AF_INET,
+        socket.AF_INET6,
+        socket.AF_INET6,
+    ]
 
 
 def _git(arguments, cwd):
