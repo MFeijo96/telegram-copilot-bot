@@ -142,41 +142,6 @@ def test_workspace_fingerprint_changes_for_tracked_and_untracked_files(tmp_path)
     assert tracked_change != untracked_change
 
 
-def test_discard_task_changes_restores_base_branch_and_keeps_task_branch(tmp_path):
-    repository_url = _create_local_remote(tmp_path)
-    project = Project("backend", "Carmelo", repository_url)
-    service = GitService(tmp_path / "workspaces")
-    _, branch = service.prepare_task_branch(project, "Tarefa abandonada")
-    checkout = tmp_path / "workspaces" / "backend"
-    (checkout / ".git" / "info" / "exclude").write_text("ignored/\n", encoding="utf-8")
-    (checkout / "staged.txt").write_text("staged\n", encoding="utf-8")
-    _git(["add", "staged.txt"], checkout)
-    (checkout / "README.md").write_text("changed\n", encoding="utf-8")
-    (checkout / "new-dir").mkdir()
-    (checkout / "new-dir" / "file.txt").write_text("new\n", encoding="utf-8")
-    (checkout / "ignored").mkdir()
-    (checkout / "ignored" / "cache.txt").write_text("keep\n", encoding="utf-8")
-
-    with pytest.raises(GitOperationError, match="não corresponde"):
-        service.discard_task_changes(project, "copilot/outra")
-    service.discard_task_changes(project, branch)
-
-    status = service.status(project)
-    assert status.branch == "main"
-    assert (checkout / "README.md").read_text(encoding="utf-8") == "initial\n"
-    assert not (checkout / "new-dir").exists()
-    assert not (checkout / "staged.txt").exists()
-    assert (checkout / "ignored" / "cache.txt").exists()
-    branches = subprocess.run(
-        ["git", "branch", "--list", branch],
-        cwd=checkout,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert branch in branches
-
-
 def test_commit_and_push_requires_approval_ready_changes_and_blocks_env_files(tmp_path):
     repository_url = _create_local_remote(tmp_path)
     project = Project("backend", "Carmelo", repository_url)
@@ -260,3 +225,164 @@ def test_pending_task_is_persisted_for_next_stage(tmp_path):
     assert task.task_id == "task1234"
     assert task.request_text == "Corrigir bug"
     assert task.branch_name == "copilot/task"
+
+
+def test_branch_controls_keep_base_and_unmerged_commits(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/first")
+    _git(["config", "user.name", "Test User"], checkout)
+    _git(["config", "user.email", "test@example.com"], checkout)
+    (checkout / "README.md").write_text("first\n", encoding="utf-8")
+    _git(["add", "README.md"], checkout)
+    _git(["commit", "-m", "First change"], checkout)
+    service.create_branch(project, "feature/second")
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "initial\n"
+    deleted, kept = service.delete_merged_branches(project)
+    assert deleted == ("feature/second",)
+    assert kept == ("feature/first",)
+    assert service.status(project).branch == "main"
+
+
+def test_task_snapshot_restores_previous_uncommitted_changes(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/test")
+    (checkout / "README.md").write_text("previous change\n", encoding="utf-8")
+    (checkout / "previous.txt").write_text("previous new file\n", encoding="utf-8")
+    service.save_task_snapshot(project, "abcdef12", "feature/test")
+    (checkout / "README.md").write_text("task change\n", encoding="utf-8")
+    (checkout / "previous.txt").unlink()
+    (checkout / "new.txt").write_text("task file\n", encoding="utf-8")
+    fingerprint = service.task_fingerprint(project)
+    service.restore_task_snapshot(project, "abcdef12", "feature/test", fingerprint)
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "previous change\n"
+    assert (checkout / "previous.txt").read_text(encoding="utf-8") == "previous new file\n"
+    assert not (checkout / "new.txt").exists()
+    assert service.status(project).branch == "feature/test"
+
+
+def test_snapshot_rejects_changes_after_task_finished(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/test")
+    service.save_task_snapshot(project, "abcdef12", "feature/test")
+    (checkout / "README.md").write_text("task\n", encoding="utf-8")
+    fingerprint = service.task_fingerprint(project)
+    (checkout / "README.md").write_text("later edit\n", encoding="utf-8")
+    with pytest.raises(GitOperationError, match="mudaram"):
+        service.restore_task_snapshot(project, "abcdef12", "feature/test", fingerprint)
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "later edit\n"
+
+
+def test_local_commit_is_blocked_on_base_and_created_only_on_work_branch(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/test")
+    _git(["config", "user.name", "Test User"], checkout)
+    _git(["config", "user.email", "test@example.com"], checkout)
+    service.switch_branch(project, "main")
+    (checkout / "README.md").write_text("changed\n", encoding="utf-8")
+    with pytest.raises(GitOperationError, match="branch base"):
+        service.commit_candidates(project)
+    with pytest.raises(GitOperationError, match="branch base"):
+        service.commit_and_push(project, "main", "No")
+    _git(["restore", "README.md"], checkout)
+    service.switch_branch(project, "feature/test")
+    (checkout / "README.md").write_text("changed\n", encoding="utf-8")
+    fingerprint = service.task_fingerprint(project)
+    commit = service.commit_local(project, "feature/test", "Atualizar apresentação", fingerprint)
+    assert commit
+    assert not service.status(project).changes
+    remote = subprocess.run(
+        ["git", "ls-remote", "--heads", repository_url, "feature/test"],
+        capture_output=True, text=True, check=True,
+    )
+    assert not remote.stdout.strip()
+
+
+def test_branch_deletion_rejects_stale_confirmation_and_dirty_checkout(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/one")
+    inventory = service.branch_inventory(project)
+    service.create_branch(project, "feature/two")
+    with pytest.raises(GitOperationError, match="mudaram"):
+        service.delete_merged_branches(project, inventory)
+    (checkout / "README.md").write_text("keep this\n", encoding="utf-8")
+    with pytest.raises(GitOperationError, match="alterações locais"):
+        service.delete_merged_branches(project)
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "keep this\n"
+    assert service.status(project).branch == "feature/two"
+
+
+def test_branch_deletion_preserves_changes_only_merged_into_local_base(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/local-only")
+    _git(["config", "user.name", "Test User"], checkout)
+    _git(["config", "user.email", "test@example.com"], checkout)
+    (checkout / "README.md").write_text("local merge\n", encoding="utf-8")
+    _git(["add", "README.md"], checkout)
+    _git(["commit", "-m", "Local change"], checkout)
+    _git(["switch", "main"], checkout)
+    _git(["merge", "--ff-only", "feature/local-only"], checkout)
+    deleted, kept = service.delete_merged_branches(project)
+    assert not deleted
+    assert kept == ("feature/local-only",)
+
+
+def test_snapshot_preserves_staged_and_unstaged_changes(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/test")
+    (checkout / "README.md").write_text("staged\n", encoding="utf-8")
+    _git(["add", "README.md"], checkout)
+    (checkout / "README.md").write_text("staged plus unstaged\n", encoding="utf-8")
+    service.save_task_snapshot(project, "abcdef12", "feature/test")
+    (checkout / "README.md").write_text("task edit\n", encoding="utf-8")
+    fingerprint = service.task_fingerprint(project)
+    service.restore_task_snapshot(project, "abcdef12", "feature/test", fingerprint)
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "staged plus unstaged\n"
+    staged = subprocess.run(
+        ["git", "show", ":README.md"], cwd=checkout, capture_output=True, text=True, check=True,
+    )
+    assert staged.stdout == "staged\n"
+
+
+def test_snapshot_restores_current_files_if_cancellation_fails(tmp_path, monkeypatch):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    checkout = tmp_path / "workspaces" / "backend"
+    service.create_branch(project, "feature/test")
+    service.save_task_snapshot(project, "abcdef12", "feature/test")
+    (checkout / "README.md").write_text("task edit\n", encoding="utf-8")
+    (checkout / "00-new.txt").write_text("task file\n", encoding="utf-8")
+    fingerprint = service.task_fingerprint(project)
+    original_run = service._run
+
+    def failing_restore(arguments, cwd):
+        if arguments[0] == "restore":
+            raise GitOperationError("simulated failure")
+        return original_run(arguments, cwd)
+
+    monkeypatch.setattr(service, "_run", failing_restore)
+    with pytest.raises(GitOperationError, match="arquivos anteriores foram mantidos"):
+        service.restore_task_snapshot(project, "abcdef12", "feature/test", fingerprint)
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "task edit\n"
+    assert (checkout / "00-new.txt").read_text(encoding="utf-8") == "task file\n"

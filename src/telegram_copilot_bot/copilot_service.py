@@ -160,6 +160,22 @@ class CopilotService:
         )
         return await self._run_prompt(workspace, prompt, model_id, allow_write=False)
 
+    async def generate_commit_message(
+        self, workspace: Path, model_id: str, changed_paths: Sequence[str]
+    ) -> str:
+        paths = "\n".join(f"- {path}" for path in changed_paths[:100])
+        prompt = (
+            "Crie uma mensagem de commit curta em português para as alterações locais listadas. "
+            "Consulte somente os arquivos listados que existirem, sem ler credenciais ou .env. "
+            "Não edite arquivos nem execute comandos. Responda somente com uma linha, "
+            "sem aspas, markdown ou explicação, com no máximo 72 caracteres.\n\n"
+            f"Arquivos alterados:\n{paths}"
+        )
+        result = await self._run_prompt(workspace, prompt, model_id, allow_write=False)
+        if result.truncated or not result.output.strip():
+            raise CopilotExecutionError("Não foi possível gerar uma mensagem de commit.")
+        return " ".join(result.output.strip().splitlines()[0].split())[:72]
+
     async def _run_prompt(
         self,
         workspace: Path,

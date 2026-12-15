@@ -9,11 +9,17 @@ Bot Python para receber comandos do Telegram e orquestrar operações Git, GitHu
 3. Execução do GitHub Copilot. **Implementada; requer autenticação local do CLI.**
 4. Validações e criação de Pull Requests com aprovação explícita. **Implementada.**
 
-`/alterar <tarefa>` clona o repositório, atualiza a branch base apenas com fast-forward, cria uma branch `copilot/...`, salva a solicitação localmente e inicia o Copilot CLI. O CLI só pode ler e editar arquivos do checkout; não executa comandos de shell, Git, testes ou Pull Requests.
+`/branch_create <nome>` clona o repositório se necessário, sincroniza a branch base com o remoto por fast-forward e cria a branch com o nome informado a partir dela. `/branch_switch <nome>` seleciona uma branch local existente. Ambos exigem checkout limpo; criar uma branch não inclui commits de outra branch de trabalho.
+
+`/alterar <tarefa>` trabalha na branch atual, sem criar outra. São permitidas várias solicitações na mesma branch, inclusive com alterações anteriores não commitadas. O bot bloqueia `/alterar`, `/commit` e publicação direta na branch base (normalmente `main`). O Copilot só pode ler e editar arquivos do checkout; não executa comandos de shell, Git, testes ou Pull Requests.
 
 Se o Copilot encontrar uma dúvida material de implementação, ele pausa a tarefa e o bot envia a pergunta. **Responda usando reply na mensagem da pergunta**. Antes de retomar, o bot confere se a branch e os arquivos do checkout continuam iguais aos do momento da pergunta. A execução continua na mesma sessão do Copilot (`--session-id`), e o prompt também inclui a solicitação original e o histórico de perguntas e respostas. São permitidas até 7 perguntas por tarefa; se ainda houver dúvida depois disso, a tarefa falha e as alterações parciais são mantidas. Enquanto aguarda resposta, o projeto fica livre para `/ask`, `/status` e `/diff`, mas não aceita outro `/alterar`. A pergunta pendente sobrevive a reinicializações: se não puder ser entregue, é reenviada ao iniciar o bot ou ao usar `/status`.
 
-`/cancelar` abandona a tarefa mais recente do projeto ativo que esteja aguardando resposta, tenha falhado ou sido interrompida. Após confirmação por botão, descarta todas as alterações não commitadas (arquivos ignorados pelo Git, como `.venv` e `node_modules`, são mantidos), volta para a branch base e mantém a branch da tarefa.
+`/cancelar` pode desfazer a última tarefa da branch atual após confirmação, restaurando as alterações anteriores e mantendo a branch. Também é possível cancelar sem desfazer nenhum arquivo. O retrato inclui alterações rastreadas e arquivos não rastreados não ignorados; arquivos ignorados pelo Git não são incluídos. Ele é armazenado localmente em `.git/telegram-copilot-snapshots` e não é enviado ao remoto. Por segurança, o desfazer é bloqueado se o checkout, commit ou staging mudar depois da tarefa, se não houver retrato seguro (por exemplo, uma tarefa antiga ou interrompida durante a execução) ou se houver arquivos sensíveis nas alterações; nesse caso, revise os arquivos ou cancele sem desfazê-los. Evite editar o checkout externamente durante uma tarefa.
+
+`/commit` solicita ao Copilot uma mensagem baseada nos arquivos alterados e cria um commit local, sem push. O comando recusa arquivos já preparados manualmente e possíveis credenciais; revise-os antes de continuar.
+
+`/delete_all_branches` pede confirmação e exclui apenas branches **locais** já integradas à base local e à base no remoto. A branch base e branches com commits não integrados são preservadas; nenhuma branch remota é excluída. O checkout precisa estar limpo e volta para a branch base.
 
 `/testar` detecta comandos conhecidos pelos manifests e executa testes e lint encontrados, com limite de cinco minutos. O processo não recebe tokens do Telegram ou do Copilot; sua saída detalhada não é enviada ao chat. É obrigatório reconhecer e aprovar ao menos um comando de teste para liberar um PR. Se não houver configuração de lint, isso é informado, mas não bloqueia a aprovação.
 
@@ -56,8 +62,12 @@ python -m telegram_copilot_bot.main
 - `/start`, `/help`, `/status`
 - `/projeto` lista projetos e indica o ativo; `/projeto <alias>` troca o projeto ativo.
 - `/ask <pergunta>` consulta o Copilot sobre os arquivos da branch atual do projeto ativo, sem permitir alterações.
-- `/alterar <tarefa>` prepara uma branch isolada e inicia a execução pelo Copilot CLI. Perguntas do Copilot são respondidas com reply na mensagem da pergunta.
-- `/cancelar` descarta, após confirmação, a tarefa aguardando resposta, com falha ou interrompida.
+- `/branch_create <nome>` cria uma branch a partir da base sincronizada.
+- `/branch_switch <nome>` troca para uma branch local existente.
+- `/delete_all_branches` pede confirmação para excluir branches locais integradas.
+- `/alterar <tarefa>` inicia o Copilot na branch atual, preservando alterações anteriores. Perguntas são respondidas com reply.
+- `/commit` gera uma mensagem e cria um commit local.
+- `/cancelar` desfaz a última tarefa, preservando alterações anteriores, ou cancela sem desfazer.
 - `/testar` executa validações reconhecidas para a tarefa concluída mais recente.
 - `/pr` solicita aprovação explícita para commit, push e abertura do Pull Request.
 - `/publish_bot` atualiza a branch padrão integrada e reinicia o bot nesta máquina Windows.

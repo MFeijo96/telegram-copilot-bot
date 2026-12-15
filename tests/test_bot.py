@@ -10,8 +10,13 @@ from telegram_copilot_bot.bot import (
     alter_command,
     ask_command,
     build_application,
+    branch_create_command,
+    branch_delete_callback,
+    branch_switch_command,
     cancel_command,
     cancel_task_callback,
+    commit_command,
+    delete_all_branches_command,
     model_command,
     pr_approval_callback,
     project_command,
@@ -61,6 +66,10 @@ def test_application_registers_authorization_before_commands(tmp_path):
         "ask",
         "status",
         "alterar",
+        "branch_create",
+        "branch_switch",
+        "delete_all_branches",
+        "commit",
         "cancelar",
         "diff",
         "testar",
@@ -392,7 +401,10 @@ def test_model_command_persists_selected_model(tmp_path):
 
 def test_copilot_worker_runs_task_and_releases_project_lock(tmp_path):
     state = ProjectState(tmp_path / "state.sqlite3")
-    task = PendingTask("task1234", "backend", "Corrigir um bug", "copilot/task")
+    task = PendingTask(
+        "task1234", "backend", "Corrigir um bug", "copilot/task",
+        cancellation_fingerprint="fp",
+    )
     state.add_pending_task(
         task.task_id,
         1234,
@@ -405,6 +417,7 @@ def test_copilot_worker_runs_task_and_releases_project_lock(tmp_path):
     git_service = SimpleNamespace(
         status=lambda project: RepositoryStatus(task.branch_name, ()),
         workspace_path=lambda project: tmp_path / "workspace",
+        task_fingerprint=lambda project: "fp",
     )
     copilot_service = SimpleNamespace(
         run_task=AsyncMock(return_value=CopilotResult("Arquivos atualizados.", False))
@@ -456,7 +469,8 @@ def test_alter_command_prepares_and_runs_task_for_active_project(tmp_path):
             "projects": ProjectCatalog([project]),
             "project_state": state,
             "git_service": SimpleNamespace(
-                prepare_task_branch=Mock(return_value=("task1234", "copilot/corrigir-bug")),
+                save_task_snapshot=Mock(return_value="fp"),
+                task_fingerprint=Mock(return_value="fp"),
                 status=Mock(return_value=RepositoryStatus("copilot/corrigir-bug", ())),
                 workspace_path=Mock(return_value=tmp_path / "workspace"),
             ),
@@ -478,13 +492,14 @@ def test_alter_command_prepares_and_runs_task_for_active_project(tmp_path):
 
     asyncio.run(execute())
 
-    assert state.get_task_status("task1234") == "completed"
+    task = state.get_latest_task(1234, "backend")
+    assert task.status == "completed"
     assert message.reply_text.await_count == 3
     assert "Recebi sua solicitação para /alterar" in (
         message.reply_text.await_args_list[0].args[0]
     )
     assert "O Copilot está trabalhando." in message.reply_text.await_args_list[1].args[0]
-    assert "Tarefa task1234 concluída" in message.reply_text.await_args_list[2].args[0]
+    assert f"Tarefa {task.task_id} concluída" in message.reply_text.await_args_list[2].args[0]
 
 
 def test_test_command_saves_success_and_fingerprint(tmp_path):
@@ -659,6 +674,7 @@ def _awaiting_state(tmp_path, clarifications=0):
         state.claim_answer("a1b2c3d4", 1234, 100 + index, f"Resposta {index}")
     state.set_awaiting_input("a1b2c3d4", "Usar JSON ou XML?", "fp")
     state.set_question_message("a1b2c3d4", 77)
+    state.set_cancellation_fingerprint("a1b2c3d4", "snapshot-fp")
     return state
 
 
@@ -694,12 +710,14 @@ def _reply_update(text, reply_to_id):
 def test_copilot_question_pauses_task_and_releases_the_project(tmp_path):
     state = ProjectState(tmp_path / "state.sqlite3")
     state.add_pending_task("a1b2c3d4", 1234, "backend", "Exportar dados", "copilot/task", "sid")
+    state.set_cancellation_fingerprint("a1b2c3d4", "snapshot-fp")
     task = state.get_task("a1b2c3d4", 1234, "backend")
     message = SimpleNamespace(reply_text=AsyncMock(return_value=SimpleNamespace(message_id=77)))
     git_service = SimpleNamespace(
         status=Mock(return_value=RepositoryStatus("copilot/task", ())),
         workspace_path=Mock(return_value=tmp_path),
         workspace_fingerprint=Mock(return_value="fp"),
+        task_fingerprint=Mock(return_value="snapshot-fp"),
     )
     copilot_service = SimpleNamespace(
         run_task=AsyncMock(return_value=CopilotResult("", False, "Usar JSON ou XML?"))
@@ -730,6 +748,7 @@ def test_reply_to_question_resumes_task_once_with_the_answer(tmp_path):
         status=Mock(return_value=RepositoryStatus("copilot/task", ("model.py",))),
         workspace_path=Mock(return_value=tmp_path),
         workspace_fingerprint=Mock(return_value="fp"),
+        task_fingerprint=Mock(return_value="snapshot-fp"),
     )
     copilot_service = SimpleNamespace(
         run_task=AsyncMock(return_value=CopilotResult("Implementado com JSON.", False))
@@ -762,6 +781,7 @@ def test_reply_is_rejected_when_the_workspace_changed_while_waiting(tmp_path):
     git_service = SimpleNamespace(
         status=Mock(return_value=RepositoryStatus("copilot/task", ("model.py",))),
         workspace_fingerprint=Mock(return_value="changed"),
+        task_fingerprint=Mock(return_value="snapshot-fp"),
     )
     copilot_service = SimpleNamespace(run_task=AsyncMock())
     context = _flow_context(state, git_service, copilot_service)
@@ -772,7 +792,7 @@ def test_reply_is_rejected_when_the_workspace_changed_while_waiting(tmp_path):
     assert state.get_task_status("a1b2c3d4") == "awaiting_input"
     copilot_service.run_task.assert_not_awaited()
     assert not context.application.bot_data["project_locks"]["backend"].locked()
-    assert "/cancelar" in update.effective_message.reply_text.await_args.args[0]
+    assert "Revise as alterações" in update.effective_message.reply_text.await_args.args[0]
 
 
 def test_question_after_the_round_limit_fails_the_task(tmp_path):
@@ -781,6 +801,7 @@ def test_question_after_the_round_limit_fails_the_task(tmp_path):
         status=Mock(return_value=RepositoryStatus("copilot/task", ())),
         workspace_path=Mock(return_value=tmp_path),
         workspace_fingerprint=Mock(return_value="fp"),
+        task_fingerprint=Mock(return_value="snapshot-fp"),
     )
     copilot_service = SimpleNamespace(
         run_task=AsyncMock(return_value=CopilotResult("", False, "Mais uma dúvida?"))
@@ -818,7 +839,7 @@ def test_cancel_requires_confirmation_then_discards_the_task(tmp_path):
     state = _awaiting_state(tmp_path)
     git_service = SimpleNamespace(
         status=Mock(return_value=RepositoryStatus("copilot/task", ("model.py",))),
-        discard_task_changes=Mock(),
+        restore_task_snapshot=Mock(),
     )
     context = _flow_context(state, git_service)
     message = SimpleNamespace(reply_text=AsyncMock())
@@ -834,7 +855,7 @@ def test_cancel_requires_confirmation_then_discards_the_task(tmp_path):
         _, keep_update = callback("task:keep:a1b2c3d4")
         await cancel_task_callback(keep_update, context)
         assert state.get_task_status("a1b2c3d4") == "awaiting_input"
-        git_service.discard_task_changes.assert_not_called()
+        git_service.restore_task_snapshot.assert_not_called()
         discard_query, discard_update = callback("task:discard:a1b2c3d4")
         await cancel_task_callback(discard_update, context)
         return discard_query
@@ -844,9 +865,123 @@ def test_cancel_requires_confirmation_then_discards_the_task(tmp_path):
     prompt = message.reply_text.await_args
     assert "model.py" in prompt.args[0]
     assert prompt.kwargs["reply_markup"] is not None
-    git_service.discard_task_changes.assert_called_once_with(PROJECT, "copilot/task")
+    git_service.restore_task_snapshot.assert_called_once_with(
+        PROJECT, "a1b2c3d4", "copilot/task", "snapshot-fp"
+    )
     assert state.get_task_status("a1b2c3d4") == "cancelled"
     assert "cancelada" in discard_query.edit_message_text.await_args.args[0]
     late_reply = _reply_update("JSON", 77)
     asyncio.run(unknown_message(late_reply, context))
     assert "não está mais" in late_reply.effective_message.reply_text.await_args.args[0]
+
+
+def test_alter_refuses_base_and_allows_multiple_tasks_with_existing_changes(tmp_path):
+    state = ProjectState(tmp_path / "state.sqlite3")
+    git = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("main", ())),
+        save_task_snapshot=Mock(return_value="fp"),
+        task_fingerprint=Mock(return_value="fp"),
+        workspace_path=Mock(return_value=tmp_path),
+    )
+    copilot = SimpleNamespace(run_task=AsyncMock(return_value=CopilotResult("Feito.", False)))
+    scheduled = []
+    context = _flow_context(state, git, copilot, scheduled)
+    context.args = ["Primeira"]
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1234), effective_message=message)
+
+    async def execute():
+        await alter_command(update, context)
+        git.save_task_snapshot.assert_not_called()
+        git.status.return_value = RepositoryStatus("feature/x", ("arquivo.py",))
+        await alter_command(update, context)
+        await asyncio.gather(*scheduled)
+        context.args = ["Segunda"]
+        await alter_command(update, context)
+        await asyncio.gather(*scheduled)
+
+    asyncio.run(execute())
+    assert copilot.run_task.await_count == 2
+    assert git.save_task_snapshot.call_count == 2
+    assert all(call.args[2] == "feature/x" for call in git.save_task_snapshot.call_args_list)
+    assert state.get_latest_task(1234, "backend").branch_name == "feature/x"
+
+
+def test_branch_commands_use_exact_name_and_delete_needs_confirmation(tmp_path):
+    state = ProjectState(tmp_path / "state.sqlite3")
+    inventory = ("feature/x 123456", "main 123456")
+    git = SimpleNamespace(
+        create_branch=Mock(return_value="feature/x"),
+        switch_branch=Mock(return_value="feature/x"),
+        branch_inventory=Mock(return_value=inventory),
+        delete_merged_branches=Mock(return_value=(("feature/x",), ())),
+    )
+    context = _flow_context(state, git)
+    context.args = ["feature/x"]
+    message = SimpleNamespace(reply_text=AsyncMock())
+    user = SimpleNamespace(id=1234)
+    update = SimpleNamespace(effective_user=user, effective_message=message)
+
+    async def execute():
+        await branch_create_command(update, context)
+        await branch_switch_command(update, context)
+        context.args = []
+        await delete_all_branches_command(update, context)
+        git.delete_merged_branches.assert_not_called()
+        keyboard = message.reply_text.await_args.kwargs["reply_markup"]
+        data = keyboard.inline_keyboard[0][0].callback_data
+        query = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock())
+        await branch_delete_callback(SimpleNamespace(callback_query=query, effective_user=user), context)
+        return query
+
+    query = asyncio.run(execute())
+    git.create_branch.assert_called_once_with(PROJECT, "feature/x")
+    git.switch_branch.assert_called_once_with(PROJECT, "feature/x")
+    git.delete_merged_branches.assert_called_once_with(PROJECT, inventory)
+    assert "feature/x" in query.edit_message_text.await_args.args[0]
+
+
+def test_commit_generates_message_and_commits_locally(tmp_path):
+    state = ProjectState(tmp_path / "state.sqlite3")
+    git = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("feature/x", ("a.py",))),
+        commit_candidates=Mock(return_value=("a.py",)),
+        task_fingerprint=Mock(return_value="fp"),
+        workspace_path=Mock(return_value=tmp_path),
+        commit_local=Mock(return_value="abc123"),
+    )
+    copilot = SimpleNamespace(generate_commit_message=AsyncMock(return_value="Corrigir cálculo"))
+    scheduled = []
+    context = _flow_context(state, git, copilot, scheduled)
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1234), effective_message=message)
+
+    async def execute():
+        await commit_command(update, context)
+        await asyncio.gather(*scheduled)
+
+    asyncio.run(execute())
+    git.commit_local.assert_called_once_with(PROJECT, "feature/x", "Corrigir cálculo", "fp")
+    assert "abc123" in message.reply_text.await_args.args[0]
+
+
+def test_old_pending_task_can_be_cancelled_without_deleting_files(tmp_path):
+    state = _awaiting_state(tmp_path)
+    state.set_cancellation_fingerprint("a1b2c3d4", None)
+    git = SimpleNamespace(status=Mock(return_value=RepositoryStatus("copilot/task", ("a.py",))))
+    context = _flow_context(state, git)
+    user = SimpleNamespace(id=1234)
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(effective_user=user, effective_message=message)
+    query = SimpleNamespace(
+        data="task:abandon:a1b2c3d4", answer=AsyncMock(), edit_message_text=AsyncMock()
+    )
+
+    async def execute():
+        await cancel_command(update, context)
+        assert "Não há retrato seguro" in message.reply_text.await_args.args[0]
+        await cancel_task_callback(SimpleNamespace(effective_user=user, callback_query=query), context)
+
+    asyncio.run(execute())
+    assert state.get_task_status("a1b2c3d4") == "cancelled"
+    assert "todas as alterações foram mantidas" in query.edit_message_text.await_args.args[0]

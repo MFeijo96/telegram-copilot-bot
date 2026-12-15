@@ -167,3 +167,12 @@ def test_settings_load_telegram_credentials_from_env_file(tmp_path, monkeypatch)
 
     assert settings.telegram_bot_token == "test-token"
     assert settings.allowed_telegram_user_id == 123456
+def test_latest_branch_task_skips_cancelled_tasks(tmp_path):
+    state = ProjectState(tmp_path / "state.sqlite3")
+    state.add_pending_task("aaaaaaaa", 123, "backend", "Primeira", "feature/a")
+    state.set_task_status("aaaaaaaa", "completed")
+    state.add_pending_task("bbbbbbbb", 123, "backend", "Outra branch", "feature/b")
+    state.add_pending_task("cccccccc", 123, "backend", "Segunda", "feature/a")
+    state.set_task_status("cccccccc", "cancelled")
+    assert state.get_latest_branch_task(123, "backend", "feature/a").task_id == "aaaaaaaa"
+    assert state.get_latest_branch_task(123, "backend", "feature/b").task_id == "bbbbbbbb"

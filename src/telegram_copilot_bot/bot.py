@@ -41,7 +41,7 @@ DEFAULT_PROJECT_ALIAS = "backend"
 MAX_TELEGRAM_MESSAGE_LENGTH = 3900
 MAX_CLARIFICATION_ROUNDS = 7
 MAX_ANSWER_LENGTH = 2000
-CANCELLABLE_TASK_STATUSES = {"awaiting_input", "failed", "interrupted"}
+CANCELLABLE_TASK_STATUSES = {"awaiting_input", "failed", "interrupted", "completed"}
 BOT_COMMANDS = [
     BotCommand("start", "Iniciar o bot"),
     BotCommand("help", "Mostrar os comandos"),
@@ -49,6 +49,10 @@ BOT_COMMANDS = [
     BotCommand("projeto", "Listar ou selecionar um projeto"),
     BotCommand("ask", "Perguntar sobre a branch atual"),
     BotCommand("alterar", "Solicitar uma alteração"),
+    BotCommand("branch_create", "Criar branch a partir da base"),
+    BotCommand("branch_switch", "Trocar de branch local"),
+    BotCommand("delete_all_branches", "Excluir branches locais integradas"),
+    BotCommand("commit", "Criar commit na branch atual"),
     BotCommand("cancelar", "Descartar a tarefa não concluída"),
     BotCommand("diff", "Consultar o diff"),
     BotCommand("testar", "Executar testes"),
@@ -88,6 +92,7 @@ def build_application(
     )
     application.bot_data["allowed_user_id"] = settings.allowed_telegram_user_id
     application.bot_data["project_locks"] = {}
+    application.bot_data["branch_deletions"] = {}
 
     application.add_handler(TypeHandler(Update, _authorize_update), group=-1)
     application.add_handler(CommandHandler("start", start_command))
@@ -96,6 +101,10 @@ def build_application(
     application.add_handler(CommandHandler("projeto", project_command))
     application.add_handler(CommandHandler("ask", ask_command))
     application.add_handler(CommandHandler("alterar", alter_command))
+    application.add_handler(CommandHandler("branch_create", branch_create_command))
+    application.add_handler(CommandHandler("branch_switch", branch_switch_command))
+    application.add_handler(CommandHandler("delete_all_branches", delete_all_branches_command))
+    application.add_handler(CommandHandler("commit", commit_command))
     application.add_handler(CommandHandler("cancelar", cancel_command))
     application.add_handler(CommandHandler("diff", diff_command))
     application.add_handler(CommandHandler("modelo", model_command))
@@ -107,7 +116,10 @@ def build_application(
         CallbackQueryHandler(pr_approval_callback, pattern=r"^pr:(approve|cancel):[a-f0-9]{8}$")
     )
     application.add_handler(
-        CallbackQueryHandler(cancel_task_callback, pattern=r"^task:(discard|keep):[a-f0-9]{8}$")
+        CallbackQueryHandler(cancel_task_callback, pattern=r"^task:(discard|abandon|keep):[a-f0-9]{8}$")
+    )
+    application.add_handler(
+        CallbackQueryHandler(branch_delete_callback, pattern=r"^branches:(delete|keep):[a-f0-9]{8}$")
     )
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_message))
     application.add_error_handler(error_handler)
@@ -202,8 +214,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/projeto — listar projetos\n"
             "/projeto <alias> — alternar projeto\n"
             "/ask <pergunta> — perguntar sobre a branch atual sem alterar arquivos\n"
-            "/alterar <tarefa> — preparar branch para uma alteração\n"
-            "/cancelar — descartar a tarefa aguardando resposta, com falha ou interrompida\n"
+            "/branch_create <nome> — criar branch a partir da base\n"
+            "/branch_switch <nome> — trocar de branch local\n"
+            "/delete_all_branches — excluir branches locais já integradas, com confirmação\n"
+            "/alterar <tarefa> — alterar a branch atual, exceto a base\n"
+            "/commit — criar commit local das alterações\n"
+            "/cancelar — desfazer a última tarefa, preservando alterações anteriores\n"
             "/diff — consultar as alterações locais\n"
             "/testar — detectar e executar testes/lint\n"
             "/pr — revisar e aprovar commit, push e Pull Request\n"
@@ -441,7 +457,12 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text("O projeto ativo não existe na configuração.")
         return
 
-    task = state.get_latest_task(user.id, project.alias)
+    try:
+        selected_branch = (await asyncio.to_thread(git_service.status, project)).branch
+    except GitOperationError as exc:
+        await message.reply_text(f"Não foi possível consultar a branch: {exc}")
+        return
+    task = state.get_latest_branch_task(user.id, project.alias, selected_branch)
     if task is None:
         await message.reply_text("Não há tarefa registrada neste projeto. Use /alterar primeiro.")
         return
@@ -575,7 +596,15 @@ async def pull_request_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await message.reply_text("O projeto ativo não existe na configuração.")
         return
 
-    task = state.get_latest_task(user.id, project.alias)
+    try:
+        selected_branch = (await asyncio.to_thread(git_service.status, project)).branch
+    except GitOperationError as exc:
+        await message.reply_text(f"Não foi possível consultar a branch: {exc}")
+        return
+    if selected_branch == project.base_branch:
+        await message.reply_text("Não é permitido publicar diretamente na branch base.")
+        return
+    task = state.get_latest_branch_task(user.id, project.alias, selected_branch)
     if task is None or task.status != "completed":
         await message.reply_text("Não há uma tarefa concluída neste projeto para publicar.")
         return
@@ -704,6 +733,10 @@ async def pr_approval_callback(
     if task.status != "completed" or task.validation_status != "passed":
         await query.answer("A tarefa ou a validação não está mais pronta.", show_alert=True)
         return
+    latest = state.get_latest_branch_task(user.id, project.alias, task.branch_name)
+    if task.branch_name == project.base_branch or latest is None or latest.task_id != task.task_id:
+        await query.answer("Esta aprovação não é válida para a tarefa atual da branch.", show_alert=True)
+        return
 
     project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
     if project_lock.locked():
@@ -829,6 +862,206 @@ async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     logger.info("Received /modelos")
 
 
+async def _branch_operation(update: Update, context: ContextTypes.DEFAULT_TYPE, create: bool) -> None:
+    user, message = update.effective_user, update.effective_message
+    if user is None or message is None:
+        return
+    command = "branch_create" if create else "branch_switch"
+    if len(context.args) != 1:
+        await message.reply_text(f"Uso: /{command} <nome-da-branch>")
+        return
+    data = context.application.bot_data
+    state: ProjectState = data["project_state"]
+    project = data["projects"].get(state.get_active_alias(user.id, DEFAULT_PROJECT_ALIAS))
+    if project is None:
+        await message.reply_text("O projeto ativo não existe na configuração.")
+        return
+    latest = state.get_latest_task(user.id, project.alias)
+    if latest is not None and latest.status == "awaiting_input":
+        await message.reply_text("A tarefa atual aguarda resposta. Responda ou use /cancelar antes de trocar de branch.")
+        return
+    lock = data["project_locks"].setdefault(project.alias, asyncio.Lock())
+    if lock.locked():
+        await message.reply_text(f"O projeto {project.alias} está ocupado.")
+        return
+    async with lock:
+        try:
+            service: GitService = data["git_service"]
+            operation = service.create_branch if create else service.switch_branch
+            branch = await asyncio.to_thread(operation, project, context.args[0])
+        except GitOperationError as exc:
+            await message.reply_text(f"Não foi possível alterar a branch: {exc}")
+            return
+    await message.reply_text(f"Branch ativa em {project.alias}: {branch}.")
+
+
+async def branch_create_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _branch_operation(update, context, True)
+
+
+async def branch_switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _branch_operation(update, context, False)
+
+
+async def delete_all_branches_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user, message = update.effective_user, update.effective_message
+    if user is None or message is None:
+        return
+    if context.args:
+        await message.reply_text("Uso: /delete_all_branches")
+        return
+    data = context.application.bot_data
+    state: ProjectState = data["project_state"]
+    project = data["projects"].get(state.get_active_alias(user.id, DEFAULT_PROJECT_ALIAS))
+    if project is None:
+        await message.reply_text("O projeto ativo não existe na configuração.")
+        return
+    latest = state.get_latest_task(user.id, project.alias)
+    if latest is not None and latest.status == "awaiting_input":
+        await message.reply_text("A tarefa atual aguarda resposta. Responda ou use /cancelar antes.")
+        return
+    lock = data["project_locks"].setdefault(project.alias, asyncio.Lock())
+    if lock.locked():
+        await message.reply_text(f"O projeto {project.alias} está ocupado.")
+        return
+    async with lock:
+        try:
+            inventory = await asyncio.to_thread(data["git_service"].branch_inventory, project)
+        except GitOperationError as exc:
+            await message.reply_text(f"Não foi possível listar as branches: {exc}")
+            return
+        token = uuid4().hex[:8]
+        data.setdefault("branch_deletions", {})[token] = (user.id, project.alias, inventory)
+    names = [entry.rsplit(" ", 1)[0] for entry in inventory]
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Excluir branches integradas", callback_data=f"branches:delete:{token}"),
+        InlineKeyboardButton("Manter", callback_data=f"branches:keep:{token}"),
+    ]])
+    preview = (
+        f"Excluir branches locais de {project.alias}?\n"
+        f"A branch {project.base_branch} e branches que não estejam integradas tanto à base "
+        "local quanto à remota serão preservadas. "
+        "Nenhuma branch remota será excluída. O checkout precisa estar limpo e retornará à base.\n"
+        + "\n".join(names)
+    )
+    if len(preview) > MAX_TELEGRAM_MESSAGE_LENGTH:
+        data["branch_deletions"].pop(token, None)
+        await message.reply_text(
+            "Há branches demais para exibir uma confirmação completa. Nenhuma branch foi excluída."
+        )
+        return
+    await message.reply_text(
+        preview,
+        reply_markup=keyboard,
+    )
+
+
+async def branch_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query, user = update.callback_query, update.effective_user
+    if query is None or user is None or not query.data:
+        return
+    match = re.fullmatch(r"branches:(delete|keep):([a-f0-9]{8})", query.data)
+    if match is None:
+        return
+    action, token = match.groups()
+    data = context.application.bot_data
+    entry = data.setdefault("branch_deletions", {}).get(token)
+    if entry is None or entry[0] != user.id:
+        await query.answer("Confirmação expirada.", show_alert=True)
+        return
+    _, alias, inventory = entry
+    project = data["projects"].get(alias)
+    if project is None:
+        await query.answer("Projeto não configurado.", show_alert=True)
+        return
+    if action == "keep":
+        data["branch_deletions"].pop(token, None)
+        await query.answer("Operação cancelada.")
+        await query.edit_message_text("Nenhuma branch foi excluída.")
+        return
+    lock = data["project_locks"].setdefault(alias, asyncio.Lock())
+    if lock.locked():
+        await query.answer("O projeto está ocupado.", show_alert=True)
+        return
+    async with lock:
+        latest = data["project_state"].get_latest_task(user.id, alias)
+        if latest is not None and latest.status == "awaiting_input":
+            await query.answer("Há uma tarefa aguardando resposta.", show_alert=True)
+            return
+        data["branch_deletions"].pop(token, None)
+        await query.answer("Excluindo branches integradas…")
+        try:
+            deleted, kept = await asyncio.to_thread(
+                data["git_service"].delete_merged_branches, project, inventory
+            )
+        except GitOperationError as exc:
+            await query.edit_message_text(f"Não foi possível excluir branches: {exc}")
+            return
+    await query.edit_message_text(
+        (f"Excluídas: {', '.join(deleted) or 'nenhuma'}.\n"
+         f"Preservadas: {project.base_branch}"
+         + (f", {', '.join(kept)}" if kept else "")
+         + ".")[:MAX_TELEGRAM_MESSAGE_LENGTH]
+    )
+
+
+async def commit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user, message = update.effective_user, update.effective_message
+    if user is None or message is None:
+        return
+    if context.args:
+        await message.reply_text("Uso: /commit")
+        return
+    data = context.application.bot_data
+    state: ProjectState = data["project_state"]
+    project = data["projects"].get(state.get_active_alias(user.id, DEFAULT_PROJECT_ALIAS))
+    if project is None:
+        await message.reply_text("O projeto ativo não existe na configuração.")
+        return
+    latest = state.get_latest_task(user.id, project.alias)
+    if latest is not None and latest.status == "awaiting_input":
+        await message.reply_text("A tarefa atual aguarda resposta. Responda ou use /cancelar antes do commit.")
+        return
+    lock = data["project_locks"].setdefault(project.alias, asyncio.Lock())
+    if lock.locked():
+        await message.reply_text(f"O projeto {project.alias} está ocupado.")
+        return
+    await lock.acquire()
+    try:
+        service: GitService = data["git_service"]
+        status = await asyncio.to_thread(service.status, project)
+        fingerprint_before = await asyncio.to_thread(service.task_fingerprint, project)
+        paths = await asyncio.to_thread(service.commit_candidates, project)
+        fingerprint = await asyncio.to_thread(service.task_fingerprint, project)
+        if fingerprint != fingerprint_before:
+            raise GitOperationError("Os arquivos mudaram durante a preparação do commit.")
+        model_id = state.get_model(user.id)
+        context.application.create_task(
+            _run_commit(context, message, project, status.branch, paths, fingerprint, model_id, lock),
+            update=update,
+        )
+    except (GitOperationError, RuntimeError) as exc:
+        lock.release()
+        await message.reply_text(f"Não foi possível iniciar o commit: {exc}")
+        return
+    await message.reply_text(f"Preparando commit em {status.branch}.")
+
+
+async def _run_commit(context, message, project, branch, paths, fingerprint, model_id, lock) -> None:
+    data = context.application.bot_data
+    service: GitService = data["git_service"]
+    try:
+        title = await data["copilot_service"].generate_commit_message(
+            service.workspace_path(project), model_id, paths
+        )
+        commit = await asyncio.to_thread(service.commit_local, project, branch, title, fingerprint)
+        await message.reply_text(f"Commit {commit} criado em {branch}: {title}")
+    except (GitOperationError, CopilotExecutionError) as exc:
+        await message.reply_text(f"Não foi possível criar o commit: {exc}")
+    finally:
+        lock.release()
+
+
 async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.effective_message
@@ -873,10 +1106,14 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     lock_transferred = False
     try:
         try:
-            task_id, branch_name = await asyncio.to_thread(
-                git_service.prepare_task_branch,
-                project,
-                request_text,
+            status = await asyncio.to_thread(git_service.status, project)
+            if status.branch == project.base_branch:
+                raise GitOperationError(
+                    "Não é permitido desenvolver na branch base. Use /branch_create primeiro."
+                )
+            task_id, branch_name = uuid4().hex[:8], status.branch
+            fingerprint = await asyncio.to_thread(
+                git_service.save_task_snapshot, project, task_id, branch_name
             )
         except GitOperationError as exc:
             await message.reply_text(f"Não foi possível preparar a tarefa: {exc}")
@@ -893,11 +1130,11 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 branch_name,
                 session_id,
             )
+            state.set_cancellation_fingerprint(task_id, fingerprint)
         except sqlite3.Error:
-            logger.error("Task %s branch created but task state could not be saved", task_id)
+            logger.error("Task %s could not be saved", task_id)
             await message.reply_text(
-                f"A branch {branch_name} foi criada, mas a tarefa não pôde ser salva. "
-                "Não repita o comando; verifique o banco local antes de continuar."
+                "A tarefa não pôde ser salva. Nenhuma alteração foi solicitada ao Copilot."
             )
             return
 
@@ -908,6 +1145,7 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             branch_name,
             copilot_session_id=session_id,
             telegram_user_id=user.id,
+            cancellation_fingerprint=fingerprint,
         )
         model_id = state.get_model(user.id)
         try:
@@ -950,24 +1188,28 @@ async def _run_copilot_task(
     copilot_service: CopilotService = context.application.bot_data["copilot_service"]
     try:
         state.set_task_status(task.task_id, "running")
+        state.set_cancellation_fingerprint(task.task_id, None)
     except sqlite3.Error:
         logger.error("Could not mark Copilot task %s as running", task.task_id)
         project_lock.release()
         await _reply_task_error(message, "Não foi possível atualizar o estado local da tarefa.")
         return
 
-    resumed = bool(task.clarifications)
+    executed = False
     try:
         repository_status = await asyncio.to_thread(git_service.status, project)
-        if repository_status.branch != task.branch_name:
+        if repository_status.branch != task.branch_name or repository_status.branch == project.base_branch:
             raise GitOperationError(
                 "A branch ativa mudou antes da execução. Nenhuma alteração foi solicitada ao Copilot."
             )
-        if repository_status.changes and not resumed:
+        if not task.clarifications and task.cancellation_fingerprint != await asyncio.to_thread(
+            git_service.task_fingerprint, project
+        ):
             raise GitOperationError(
-                "O checkout recebeu alterações locais antes da execução. Revise-as e tente novamente."
+                "O checkout mudou antes da execução. Revise-o e tente novamente."
             )
 
+        executed = True
         result = await copilot_service.run_task(
             git_service.workspace_path(project),
             task.request_text,
@@ -976,6 +1218,11 @@ async def _run_copilot_task(
             clarifications=task.clarifications,
             remaining_questions=MAX_CLARIFICATION_ROUNDS - len(task.clarifications),
         )
+        repository_status = await asyncio.to_thread(git_service.status, project)
+        if repository_status.branch != task.branch_name:
+            raise GitOperationError("A branch ativa mudou durante a execução.")
+        cancellation_fingerprint = await asyncio.to_thread(git_service.task_fingerprint, project)
+        state.set_cancellation_fingerprint(task.task_id, cancellation_fingerprint)
         if result.question is not None:
             if len(task.clarifications) >= MAX_CLARIFICATION_ROUNDS:
                 raise CopilotExecutionError(
@@ -992,6 +1239,13 @@ async def _run_copilot_task(
             fingerprint = await asyncio.to_thread(git_service.workspace_fingerprint, project)
     except (GitOperationError, CopilotExecutionError) as exc:
         try:
+            current = await asyncio.to_thread(git_service.status, project)
+            if executed and current.branch == task.branch_name:
+                cancellation_fingerprint = await asyncio.to_thread(git_service.task_fingerprint, project)
+                state.set_cancellation_fingerprint(task.task_id, cancellation_fingerprint)
+        except (sqlite3.Error, GitOperationError):
+            logger.warning("Could not save cancellation fingerprint for task %s", task.task_id)
+        try:
             state.set_task_status(task.task_id, "failed")
         except sqlite3.Error:
             logger.error("Could not mark Copilot task %s as failed", task.task_id)
@@ -1001,6 +1255,10 @@ async def _run_copilot_task(
             "alterações da tarefa.",
         )
         logger.warning("Copilot task %s failed", task.task_id)
+        return
+    except sqlite3.Error:
+        logger.error("Could not save Copilot task state for %s", task.task_id)
+        await _reply_task_error(message, "Não foi possível salvar o estado da tarefa; revise o workspace.")
         return
     except asyncio.CancelledError:
         try:
@@ -1163,6 +1421,11 @@ async def _answer_copilot_question(
         try:
             repository_status = await asyncio.to_thread(git_service.status, project)
             fingerprint = await asyncio.to_thread(git_service.workspace_fingerprint, project)
+            cancellation_fingerprint = (
+                await asyncio.to_thread(git_service.task_fingerprint, project)
+                if task.cancellation_fingerprint is not None
+                else None
+            )
         except GitOperationError as exc:
             await message.reply_text(
                 f"Não foi possível verificar o checkout: {exc}\nA pergunta continua pendente."
@@ -1171,11 +1434,12 @@ async def _answer_copilot_question(
         if (
             repository_status.branch != task.branch_name
             or fingerprint != task.awaiting_fingerprint
+            or cancellation_fingerprint != task.cancellation_fingerprint
         ):
             await message.reply_text(
                 f"O checkout de {project.alias} mudou desde a pergunta (branch ou arquivos). "
                 "A tarefa não foi retomada para não sobrescrever essas alterações. "
-                "Use /cancelar para descartá-la."
+                "Revise as alterações antes de continuar."
             )
             logger.warning("Workspace changed while task %s awaited input", task.task_id)
             return
@@ -1232,15 +1496,6 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await message.reply_text("O projeto ativo não existe na configuração.")
         return
 
-    task = state.get_latest_task(user.id, project.alias)
-    if task is None or task.status not in CANCELLABLE_TASK_STATUSES:
-        detail = f" A tarefa mais recente está como '{task.status}'." if task else ""
-        await message.reply_text(
-            f"Não há tarefa aguardando resposta, com falha ou interrompida em {project.alias}."
-            + detail
-        )
-        return
-
     project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
     if project_lock.locked():
         await message.reply_text(f"O projeto {project.alias} está ocupado. Tente novamente depois.")
@@ -1251,10 +1506,21 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except GitOperationError as exc:
         await message.reply_text(f"Não foi possível consultar o checkout: {exc}")
         return
-    if repository_status.branch != task.branch_name:
+    task = state.get_latest_branch_task(user.id, project.alias, repository_status.branch)
+    if task is None or task.status not in CANCELLABLE_TASK_STATUSES:
         await message.reply_text(
-            f"A branch ativa ({repository_status.branch}) não corresponde à tarefa "
-            f"{task.task_id} ({task.branch_name}). Nada foi descartado."
+            "Não há tarefa disponível para cancelamento nesta branch."
+        )
+        return
+    if task.cancellation_fingerprint is None:
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Cancelar sem desfazer", callback_data=f"task:abandon:{task.task_id}"),
+            InlineKeyboardButton("Manter tarefa", callback_data=f"task:keep:{task.task_id}"),
+        ]])
+        await message.reply_text(
+            "Não há retrato seguro para desfazer esta tarefa. Você pode cancelá-la mantendo "
+            "todas as alterações, ou manter a tarefa.",
+            reply_markup=keyboard,
         )
         return
 
@@ -1268,15 +1534,19 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     "Descartar alterações",
                     callback_data=f"task:discard:{task.task_id}",
                 ),
+                InlineKeyboardButton(
+                    "Cancelar sem desfazer",
+                    callback_data=f"task:abandon:{task.task_id}",
+                ),
                 InlineKeyboardButton("Manter", callback_data=f"task:keep:{task.task_id}"),
             ]
         ]
     )
     text = (
         f"Cancelar a tarefa {task.task_id} ({task.status}) em {project.alias}?\n"
-        f"Todas as alterações não commitadas na branch {task.branch_name} serão descartadas "
-        "(arquivos ignorados pelo Git são mantidos) e o checkout voltará para "
-        f"{project.base_branch}. A branch da tarefa será mantida.\n"
+        f"As alterações da última tarefa serão desfeitas; as alterações anteriores serão "
+        f"restauradas e a branch {task.branch_name} será mantida. A opção 'Cancelar sem "
+        "desfazer' mantém todas as alterações.\n"
         f"Arquivos:\n{changes or '  nenhuma alteração local'}"
     )
     await message.reply_text(text[:MAX_TELEGRAM_MESSAGE_LENGTH], reply_markup=keyboard)
@@ -1288,7 +1558,7 @@ async def cancel_task_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if query is None or user is None or not query.data:
         return
 
-    match = re.fullmatch(r"task:(discard|keep):([a-f0-9]{8})", query.data)
+    match = re.fullmatch(r"task:(discard|abandon|keep):([a-f0-9]{8})", query.data)
     if match is None:
         await query.answer("Solicitação inválida.", show_alert=True)
         return
@@ -1319,12 +1589,30 @@ async def cancel_task_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     await project_lock.acquire()
     try:
         task = state.get_task(task_id, user.id, project.alias)
-        if task is None or task.status not in CANCELLABLE_TASK_STATUSES:
+        latest = state.get_latest_branch_task(user.id, project.alias, task.branch_name) if task else None
+        if (
+            task is None or task.status not in CANCELLABLE_TASK_STATUSES
+            or latest is None or latest.task_id != task_id
+        ):
             await query.answer("Esta tarefa não pode mais ser cancelada.", show_alert=True)
+            return
+        if action == "abandon":
+            state.set_task_status(task_id, "cancelled")
+            await query.answer("Tarefa cancelada.")
+            await query.edit_message_text("Tarefa cancelada; todas as alterações foram mantidas.")
+            return
+        if task.cancellation_fingerprint is None:
+            await query.answer("Não há retrato seguro para desfazer esta tarefa.", show_alert=True)
             return
         await query.answer("Descartando alterações…")
         try:
-            await asyncio.to_thread(git_service.discard_task_changes, project, task.branch_name)
+            await asyncio.to_thread(
+                git_service.restore_task_snapshot,
+                project,
+                task.task_id,
+                task.branch_name,
+                task.cancellation_fingerprint,
+            )
         except GitOperationError as exc:
             await query.edit_message_text(f"Não foi possível cancelar a tarefa: {exc}")
             return
@@ -1337,8 +1625,8 @@ async def cancel_task_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             )
             return
         await query.edit_message_text(
-            f"Tarefa {task_id} cancelada. Alterações descartadas; {project.alias} está na "
-            f"branch {project.base_branch}. A branch {task.branch_name} foi mantida."
+            f"Tarefa {task_id} cancelada. Alterações anteriores restauradas; "
+            f"{project.alias} permanece na branch {task.branch_name}."
         )
         logger.info("Cancelled task %s in project %s", task_id, project.alias)
     finally:

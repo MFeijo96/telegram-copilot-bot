@@ -26,6 +26,7 @@ class PendingTask:
     awaiting_fingerprint: str | None = None
     clarifications: tuple[Clarification, ...] = ()
     telegram_user_id: int | None = None
+    cancellation_fingerprint: str | None = None
 
 
 TASK_STATUSES = {
@@ -41,17 +42,17 @@ _TASK_COLUMNS = """
     task_id, project_alias, request_text, branch_name, status,
     validation_status, pr_status, validation_fingerprint, copilot_session_id,
     pending_question, question_message_id, awaiting_fingerprint, clarifications,
-    telegram_user_id
+    telegram_user_id, cancellation_fingerprint
 """
 
 
 def _task_from_row(row) -> PendingTask:
-    (*leading, raw_clarifications, telegram_user_id) = row
+    (*leading, raw_clarifications, telegram_user_id, cancellation_fingerprint) = row
     clarifications = tuple(
         Clarification(str(item["question"]), str(item["answer"]))
         for item in json.loads(raw_clarifications or "[]")
     )
-    return PendingTask(*leading, clarifications, telegram_user_id)
+    return PendingTask(*leading, clarifications, telegram_user_id, cancellation_fingerprint)
 
 
 class ProjectState:
@@ -120,6 +121,9 @@ class ProjectState:
                 "clarifications": (
                     "ALTER TABLE pending_tasks ADD COLUMN "
                     "clarifications TEXT NOT NULL DEFAULT '[]'"
+                ),
+                "cancellation_fingerprint": (
+                    "ALTER TABLE pending_tasks ADD COLUMN cancellation_fingerprint TEXT"
                 ),
             }
             for column, statement in migrations.items():
@@ -204,6 +208,30 @@ class ProjectState:
                 (telegram_user_id, project_alias),
             ).fetchone()
         return _task_from_row(row) if row else None
+
+    def get_latest_branch_task(
+        self, telegram_user_id: int, project_alias: str, branch_name: str
+    ) -> PendingTask | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT {_TASK_COLUMNS} FROM pending_tasks
+                WHERE telegram_user_id = ? AND project_alias = ? AND branch_name = ?
+                  AND status != 'cancelled'
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (telegram_user_id, project_alias, branch_name),
+            ).fetchone()
+        return _task_from_row(row) if row else None
+
+    def set_cancellation_fingerprint(self, task_id: str, fingerprint: str | None) -> None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE pending_tasks SET cancellation_fingerprint = ? WHERE task_id = ?",
+                (fingerprint, task_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"Task not found: {task_id}")
 
     def get_task(
         self,
