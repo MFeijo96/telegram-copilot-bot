@@ -8,8 +8,8 @@
     },
     {
       "alias": "mobile",
-      "name": "Mobile",
-      "repository": null,
+      "name": "MeuCafofo",
+      "repository": "https://github.com/MFeijo96/MeuCafofo",
       "base_branch": "main"
     },
     {

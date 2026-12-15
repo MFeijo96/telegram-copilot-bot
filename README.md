@@ -75,6 +75,17 @@ python -m telegram_copilot_bot.main
 - `/modelos` explica como consultar os modelos disponíveis no próprio Copilot CLI (`/models`).
 - `/diff` mostra o diff rastreado do projeto ativo.
 
+## Desenvolvimento mobile ao vivo (alias `mobile`)
+
+O alias `mobile` aponta para o MeuCafofo (Expo). Fluxo:
+
+1. No Telegram: `/projeto mobile` e `/branch_create <nome>` (clona em `workspaces/mobile`).
+2. No PC, em outro terminal: `.\scripts\dev_mobile.ps1` (instala dependências na primeira vez e roda `expo start --tunnel`).
+3. No Android, abra o Expo Go e escaneie o QR code (uma vez).
+4. Use `/alterar <pedido>` no Telegram: ao salvar os arquivos, o app recarrega sozinho no celular.
+
+O PC e o servidor precisam ficar ligados; bibliotecas nativas novas exigem um novo build.
+
 ## Testes
 
 ```powershell
