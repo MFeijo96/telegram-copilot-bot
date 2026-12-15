@@ -223,6 +223,22 @@ class GitService:
         with self._project_lock(project.alias):
             return self._prepare_task_branch(project, request_text)
 
+    def discard_task_changes(self, project: Project, expected_branch: str) -> None:
+        """Discards uncommitted task changes and returns to the base branch.
+
+        Ignored files (dependencies, build outputs) are kept; the task branch is not deleted.
+        """
+        with self._project_lock(project.alias):
+            repository_path = self._require_repository(project)
+            branch = self._run(["branch", "--show-current"], repository_path).strip()
+            if branch != expected_branch:
+                raise GitOperationError(
+                    "A branch ativa não corresponde à tarefa. Nenhuma alteração foi descartada."
+                )
+            self._run(["reset", "--hard", "HEAD"], repository_path)
+            self._run(["clean", "-fd"], repository_path)
+            self._switch_to_base_branch(project, repository_path)
+
     def _prepare_task_branch(self, project: Project, request_text: str) -> tuple[str, str]:
         repository_path = self._ensure_repository(project)
         if self._run(

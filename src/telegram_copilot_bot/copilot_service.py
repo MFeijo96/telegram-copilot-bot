@@ -1,20 +1,61 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import shutil
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from telegram_copilot_bot.state import Clarification
 
 
 class CopilotExecutionError(RuntimeError):
     """Raised when the Copilot CLI cannot complete a coding task."""
 
 
+QUESTION_START = "[[PERGUNTA_AO_USUARIO]]"
+QUESTION_END = "[[/PERGUNTA_AO_USUARIO]]"
+MAX_QUESTION_LENGTH = 3000
+_HISTORY_ITEM_LIMIT = 600
+
+
 @dataclass(frozen=True)
 class CopilotResult:
     output: str
     truncated: bool
+    question: str | None = None
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def parse_question(output: str) -> tuple[str, str | None]:
+    """Splits the agent output into (summary, question).
+
+    A question is only recognized when the output ends with a complete marker block.
+    """
+    lines = output.rstrip().splitlines()
+    stripped = [line.strip() for line in lines]
+    if stripped and stripped[-1] == QUESTION_END:
+        body = stripped[:-1]
+        if QUESTION_START not in body:
+            raise CopilotExecutionError("O Copilot retornou uma pergunta em formato inválido.")
+        start = len(body) - 1 - body[::-1].index(QUESTION_START)
+        question = "\n".join(lines[start + 1 : -1]).strip()
+        if not question:
+            raise CopilotExecutionError("O Copilot sinalizou uma pergunta, mas ela veio vazia.")
+        if len(question) > MAX_QUESTION_LENGTH:
+            question = question[:MAX_QUESTION_LENGTH] + "…"
+        return "\n".join(lines[:start]).strip(), question
+    last_start = max((i for i, line in enumerate(stripped) if line == QUESTION_START), default=-1)
+    last_end = max((i for i, line in enumerate(stripped) if line == QUESTION_END), default=-1)
+    if last_start > last_end:
+        raise CopilotExecutionError(
+            "O Copilot iniciou uma pergunta, mas a resposta ficou incompleta."
+        )
+    return output, None
 
 
 class CopilotService:
@@ -29,6 +70,104 @@ class CopilotService:
         workspace: Path,
         request_text: str,
         model_id: str,
+        *,
+        session_id: str | None = None,
+        clarifications: Sequence[Clarification] = (),
+        remaining_questions: int = 0,
+    ) -> CopilotResult:
+        limits = (
+            "Limites desta execução:\n"
+            "- Trabalhe somente nos arquivos do checkout atual.\n"
+            "- Não leia nem altere arquivos .env, arquivos de credenciais ou a pasta .git.\n"
+            "- Não execute comandos, Git, testes, Pull Requests ou operações externas.\n"
+            "- Não faça commit nem push.\n\n"
+        )
+        if remaining_questions > 0:
+            budget = f"- Você ainda pode fazer no máximo {remaining_questions} pergunta(s).\n"
+        else:
+            budget = (
+                "- O limite de perguntas foi atingido. Se ainda restar dúvida material, "
+                "descreva-a no bloco de pergunta: a tarefa será encerrada para que o usuário "
+                "a refaça com mais detalhes.\n"
+            )
+        questions = (
+            "Dúvidas de implementação:\n"
+            "- Se surgir ambiguidade ou decisão material (comportamento esperado, design, "
+            "escopo, compatibilidade ou risco) que o código e as instruções do projeto não "
+            "resolvam com segurança, não presuma: pare e pergunte ao usuário.\n"
+            "- Não pergunte sobre detalhes triviais nem peça confirmação do que já está claro.\n"
+            "- Para perguntar, termine a resposta exatamente com as linhas:\n"
+            f"{QUESTION_START}\n"
+            "<pergunta clara e autossuficiente, com as opções e sua recomendação>\n"
+            f"{QUESTION_END}\n"
+            "- Faça uma pergunta por vez (itens relacionados podem ser agrupados). As "
+            "alterações já feitas permanecem no checkout e a tarefa continua após a resposta.\n"
+            f"{budget}"
+            "- Se não houver dúvidas, conclua a tarefa sem usar esses marcadores.\n\n"
+        )
+        closing = "Ao terminar, informe resumidamente as alterações e qualquer limitação.\n\n"
+        if not clarifications:
+            prompt = (
+                "Implemente a solicitação abaixo neste repositório, seguindo as instruções e os "
+                "padrões existentes no projeto.\n\n"
+                f"{limits}{questions}{closing}"
+                f"Solicitação:\n{request_text}"
+            )
+        else:
+            history = "\n".join(
+                f"{index}. Pergunta: {_clip(item.question, _HISTORY_ITEM_LIMIT)}\n"
+                f"   Resposta: {_clip(item.answer, _HISTORY_ITEM_LIMIT)}"
+                for index, item in enumerate(clarifications[:-1], start=1)
+            )
+            prompt = (
+                "Continue a implementação da solicitação abaixo, que foi pausada para consultar "
+                "o usuário. O checkout já contém as alterações feitas nas execuções anteriores "
+                "desta tarefa; continue a partir delas e não as desfaça sem necessidade.\n\n"
+                f"{limits}{questions}{closing}"
+                f"Solicitação original:\n{request_text}\n\n"
+                + (f"Perguntas anteriores já respondidas:\n{history}\n\n" if history else "")
+                + f"Sua última pergunta:\n{_clip(clarifications[-1].question, _HISTORY_ITEM_LIMIT)}\n\n"
+                f"Resposta do usuário:\n{clarifications[-1].answer}"
+            )
+        result = await self._run_prompt(
+            workspace,
+            prompt,
+            model_id,
+            allow_write=True,
+            session_id=session_id,
+        )
+        summary, question = parse_question(result.output)
+        return CopilotResult(summary, result.truncated, question)
+
+    async def ask_question(
+        self,
+        workspace: Path,
+        question: str,
+        model_id: str,
+        branch_name: str,
+    ) -> CopilotResult:
+        prompt = (
+            "Responda à pergunta abaixo sobre este repositório, usando somente o conteúdo do "
+            "checkout atual. A branch ativa é informada como contexto; considere também as "
+            "alterações locais visíveis nos arquivos.\n\n"
+            "Limites desta execução:\n"
+            "- Apenas leia arquivos do projeto para responder; não crie, altere ou apague arquivos.\n"
+            "- Não leia arquivos .env, credenciais ou a pasta .git.\n"
+            "- Não execute comandos, Git, testes, Pull Requests ou operações externas.\n"
+            "- Cite os caminhos dos arquivos que fundamentam a resposta e sinalize incertezas.\n\n"
+            f"Branch ativa: {branch_name}\n"
+            f"Pergunta:\n{question}"
+        )
+        return await self._run_prompt(workspace, prompt, model_id, allow_write=False)
+
+    async def _run_prompt(
+        self,
+        workspace: Path,
+        prompt: str,
+        model_id: str,
+        *,
+        allow_write: bool,
+        session_id: str | None = None,
     ) -> CopilotResult:
         if not workspace.is_dir():
             raise CopilotExecutionError("O checkout do projeto não está disponível.")
@@ -40,17 +179,6 @@ class CopilotService:
             )
 
         resolved_workspace = workspace.resolve()
-        prompt = (
-            "Implemente a solicitação abaixo neste repositório, seguindo as instruções e os padrões "
-            "existentes no projeto.\n\n"
-            "Limites desta execução:\n"
-            "- Trabalhe somente nos arquivos do checkout atual.\n"
-            "- Não leia nem altere arquivos .env, arquivos de credenciais ou a pasta .git.\n"
-            "- Não execute comandos, Git, testes, Pull Requests ou operações externas.\n"
-            "- Não faça commit nem push.\n"
-            "- Ao terminar, informe resumidamente as alterações e qualquer limitação.\n\n"
-            f"Solicitação:\n{request_text}"
-        )
         arguments = [
             executable,
             "--prompt",
@@ -59,8 +187,22 @@ class CopilotService:
             model_id,
             "--allow-tool",
             f"read({resolved_workspace}/**)",
-            "--allow-tool",
-            f"write({resolved_workspace}/**)",
+            "--silent",
+            "--no-ask-user",
+        ]
+        if session_id is not None:
+            arguments.append(f"--session-id={session_id}")
+        if allow_write:
+            arguments.extend(
+                [
+                    "--allow-tool",
+                    f"write({resolved_workspace}/**)",
+                ]
+            )
+        else:
+            arguments.extend(["--deny-tool", "write"])
+        arguments.extend(
+            [
             "--deny-tool",
             "shell",
             "--deny-tool",
@@ -80,7 +222,8 @@ class CopilotService:
             "--deny-tool",
             f"write({resolved_workspace}/**/.env*)",
             "--secret-env-vars=GH_TOKEN,GITHUB_TOKEN,COPILOT_GITHUB_TOKEN",
-        ]
+            ]
+        )
         environment = os.environ.copy()
         for name in tuple(environment):
             if name.startswith(("TELEGRAM_", "BOT_")):
@@ -145,12 +288,13 @@ class CopilotService:
             pass
 
     async def _read_output(self, stream: asyncio.StreamReader) -> tuple[bytes, bool]:
+        # Keeps the tail: the final summary and any question marker are at the end.
         output = bytearray()
         truncated = False
         while chunk := await stream.read(8192):
-            remaining = self.MAX_CAPTURE_BYTES - len(output)
-            if remaining > 0:
-                output.extend(chunk[:remaining])
-            if len(chunk) > remaining:
+            output.extend(chunk)
+            excess = len(output) - self.MAX_CAPTURE_BYTES
+            if excess > 0:
+                del output[:excess]
                 truncated = True
         return bytes(output), truncated

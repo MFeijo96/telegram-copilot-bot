@@ -11,6 +11,12 @@
       "name": "Mobile",
       "repository": null,
       "base_branch": "main"
+    },
+    {
+      "alias": "bot",
+      "name": "Telegram Copilot Bot",
+      "repository": "https://github.com/MFeijo96/telegram-copilot-bot",
+      "base_branch": "main"
     }
   ]
 }

@@ -8,18 +8,22 @@ from telegram_copilot_bot.bot import (
     _authorize_update,
     _run_copilot_task,
     alter_command,
+    ask_command,
     build_application,
+    cancel_command,
+    cancel_task_callback,
     model_command,
     pr_approval_callback,
     project_command,
     publish_bot_command,
     pull_request_command,
+    unknown_message,
 )
 from telegram_copilot_bot.bot import test_command as handle_test_command
 from telegram_copilot_bot.config import Project, ProjectCatalog, Settings
 from telegram_copilot_bot.copilot_service import CopilotResult, CopilotService
 from telegram_copilot_bot.git_service import GitService, RepositoryStatus
-from telegram_copilot_bot.state import PendingTask, ProjectState
+from telegram_copilot_bot.state import Clarification, PendingTask, ProjectState
 from telegram_copilot_bot.validation_service import ValidationCheck, ValidationResult
 
 
@@ -54,13 +58,137 @@ def test_application_registers_authorization_before_commands(tmp_path):
     }
     assert {
         "projeto",
+        "ask",
         "status",
         "alterar",
+        "cancelar",
         "diff",
         "testar",
         "pr",
         "publish_bot",
     } <= command_names
+
+
+def test_ask_command_uses_the_active_branch_without_modifying_it(tmp_path):
+    project = Project("backend", "Carmelo", "https://github.com/MFeijo96/Carmelo")
+    state = ProjectState(tmp_path / "state.sqlite3")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    git_service = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("copilot/current", ())),
+        workspace_path=Mock(return_value=workspace),
+    )
+    copilot_service = SimpleNamespace(
+        ask_question=AsyncMock(
+            return_value=CopilotResult("A resposta cita src/main.py.", False)
+        )
+    )
+    message = SimpleNamespace(reply_text=AsyncMock())
+    scheduled = []
+    project_locks = {}
+
+    def create_task(coroutine, update=None):
+        scheduled.append(coroutine)
+
+    application = SimpleNamespace(
+        bot_data={
+            "projects": ProjectCatalog([project]),
+            "project_state": state,
+            "git_service": git_service,
+            "copilot_service": copilot_service,
+            "project_locks": project_locks,
+        },
+        create_task=create_task,
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1234),
+        effective_message=message,
+    )
+    context = SimpleNamespace(application=application, args=["Por", "que?", "em", "src/main.py?"])
+
+    async def execute():
+        await ask_command(update, context)
+        assert len(scheduled) == 1
+        assert project_locks["backend"].locked()
+        await scheduled[0]
+
+    asyncio.run(execute())
+
+    copilot_service.ask_question.assert_awaited_once_with(
+        workspace,
+        "Por que? em src/main.py?",
+        "auto",
+        "copilot/current",
+    )
+    assert git_service.status.call_count == 3
+    assert "branch copilot/current" in message.reply_text.await_args_list[0].args[0]
+    assert "A resposta cita src/main.py." in message.reply_text.await_args_list[1].args[0]
+    assert not project_locks["backend"].locked()
+
+
+def test_ask_command_requires_a_question_without_accessing_the_project():
+    git_service = SimpleNamespace(status=Mock())
+    message = SimpleNamespace(reply_text=AsyncMock())
+    application = SimpleNamespace(
+        bot_data={"git_service": git_service},
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1234),
+        effective_message=message,
+    )
+    context = SimpleNamespace(application=application, args=[])
+
+    asyncio.run(ask_command(update, context))
+
+    git_service.status.assert_not_called()
+    assert "Use /ask" in message.reply_text.await_args.args[0]
+
+
+def test_ask_command_discards_the_answer_if_the_branch_changes_during_execution(tmp_path):
+    project = Project("backend", "Carmelo", "https://github.com/MFeijo96/Carmelo")
+    state = ProjectState(tmp_path / "state.sqlite3")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    git_service = SimpleNamespace(
+        status=Mock(
+            side_effect=[
+                RepositoryStatus("copilot/current", ()),
+                RepositoryStatus("copilot/current", ()),
+                RepositoryStatus("main", ()),
+            ]
+        ),
+        workspace_path=Mock(return_value=workspace),
+    )
+    copilot_service = SimpleNamespace(
+        ask_question=AsyncMock(return_value=CopilotResult("Stale answer.", False))
+    )
+    message = SimpleNamespace(reply_text=AsyncMock())
+    scheduled = []
+    application = SimpleNamespace(
+        bot_data={
+            "projects": ProjectCatalog([project]),
+            "project_state": state,
+            "git_service": git_service,
+            "copilot_service": copilot_service,
+            "project_locks": {},
+        },
+        create_task=lambda coroutine, update=None: scheduled.append(coroutine),
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1234),
+        effective_message=message,
+    )
+    context = SimpleNamespace(application=application, args=["Pergunta"])
+
+    async def execute():
+        await ask_command(update, context)
+        await scheduled[0]
+
+    asyncio.run(execute())
+
+    assert "branch mudou durante a consulta" in message.reply_text.await_args_list[1].args[0]
+    assert "Stale answer." not in message.reply_text.await_args_list[1].args[0]
+    copilot_service.ask_question.assert_awaited_once()
 
 
 def test_publish_bot_command_restarts_only_when_an_integrated_update_exists(
@@ -84,6 +212,9 @@ def test_publish_bot_command_restarts_only_when_an_integrated_update_exists(
     publisher.prepare_update.assert_called_once_with()
     publisher.launch_update.assert_called_once_with("a" * 40, 2468)
     application.stop_running.assert_called_once_with()
+    assert "Recebi sua solicitação para /publish_bot" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
     assert "reiniciar agora" in message.reply_text.await_args.args[0]
 
 
@@ -105,6 +236,9 @@ def test_publish_bot_command_does_not_restart_when_already_current():
     publisher.prepare_update.assert_called_once_with()
     publisher.launch_update.assert_not_called()
     application.stop_running.assert_not_called()
+    assert "Recebi sua solicitação para /publish_bot" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
     assert "versão integrada mais recente" in message.reply_text.await_args.args[0]
 
 
@@ -172,6 +306,9 @@ def test_project_command_selects_mobile_and_warns_about_missing_repository(tmp_p
 
     asyncio.run(project_command(update, context))
 
+    assert "Recebi sua solicitação para /projeto" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
     assert message.reply_text.await_args.args[0] == (
         "Projeto ativo: mobile (Mobile). O endereço do repositório ainda precisa ser configurado."
     )
@@ -183,6 +320,11 @@ def test_project_command_lists_projects_and_active_project(tmp_path):
         [
             Project("backend", "Carmelo", "https://github.com/MFeijo96/Carmelo"),
             Project("mobile", "Mobile", None),
+            Project(
+                "bot",
+                "Telegram Copilot Bot",
+                "https://github.com/MFeijo96/telegram-copilot-bot",
+            ),
         ]
     )
     state = ProjectState(tmp_path / "state.sqlite3")
@@ -196,9 +338,13 @@ def test_project_command_lists_projects_and_active_project(tmp_path):
 
     asyncio.run(project_command(update, context))
 
-    reply = message.reply_text.await_args.args[0]
+    assert "Recebi sua solicitação para /projeto" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
+    reply = message.reply_text.await_args_list[1].args[0]
     assert "backend: Carmelo" in reply
     assert "mobile: Mobile" in reply
+    assert "bot: Telegram Copilot Bot" in reply
     assert "backend: Carmelo — https://github.com/MFeijo96/Carmelo (ativo)" in reply
     assert state.get_active_alias(user.id, "backend") == "backend"
 
@@ -221,6 +367,9 @@ def test_project_command_rejects_unknown_alias_without_changing_active_project(t
 
     asyncio.run(project_command(update, context))
 
+    assert "Recebi sua solicitação para /projeto" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
     assert message.reply_text.await_args.args[0] == (
         "Alias desconhecido. Projetos disponíveis: backend, mobile"
     )
@@ -283,6 +432,9 @@ def test_copilot_worker_runs_task_and_releases_project_lock(tmp_path):
         tmp_path / "workspace",
         task.request_text,
         "auto",
+        session_id=None,
+        clarifications=(),
+        remaining_questions=7,
     )
 
 
@@ -327,9 +479,12 @@ def test_alter_command_prepares_and_runs_task_for_active_project(tmp_path):
     asyncio.run(execute())
 
     assert state.get_task_status("task1234") == "completed"
-    assert message.reply_text.await_count == 2
-    assert "O Copilot está trabalhando." in message.reply_text.await_args_list[0].args[0]
-    assert "Tarefa task1234 concluída" in message.reply_text.await_args_list[1].args[0]
+    assert message.reply_text.await_count == 3
+    assert "Recebi sua solicitação para /alterar" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
+    assert "O Copilot está trabalhando." in message.reply_text.await_args_list[1].args[0]
+    assert "Tarefa task1234 concluída" in message.reply_text.await_args_list[2].args[0]
 
 
 def test_test_command_saves_success_and_fingerprint(tmp_path):
@@ -375,6 +530,9 @@ def test_test_command_saves_success_and_fingerprint(tmp_path):
     saved_task = state.get_latest_task(1234, "backend")
     assert saved_task.validation_status == "passed"
     assert saved_task.validation_fingerprint == "fingerprint"
+    assert "Recebi sua solicitação para /testar" in (
+        message.reply_text.await_args_list[0].args[0]
+    )
     assert "Validação aprovada" in message.reply_text.await_args.args[0]
     assert not application.bot_data["project_locks"]["backend"].locked()
 
@@ -486,3 +644,209 @@ def test_pr_requires_inline_approval_then_commits_pushes_and_creates_pr(tmp_path
     )
     pull_request_service.create.assert_called_once()
     assert "pull/42" in callback_query.edit_message_text.await_args.args[0]
+
+
+PROJECT = Project("backend", "Carmelo", "https://github.com/MFeijo96/Carmelo")
+
+
+def _awaiting_state(tmp_path, clarifications=0):
+    state = ProjectState(tmp_path / "state.sqlite3")
+    state.add_pending_task("a1b2c3d4", 1234, "backend", "Exportar dados", "copilot/task", "sid")
+    state.set_task_status("a1b2c3d4", "running")
+    for index in range(clarifications):
+        state.set_awaiting_input("a1b2c3d4", f"Pergunta {index}?", "fp")
+        state.set_question_message("a1b2c3d4", 100 + index)
+        state.claim_answer("a1b2c3d4", 1234, 100 + index, f"Resposta {index}")
+    state.set_awaiting_input("a1b2c3d4", "Usar JSON ou XML?", "fp")
+    state.set_question_message("a1b2c3d4", 77)
+    return state
+
+
+def _flow_context(state, git_service, copilot_service=None, scheduled=None):
+    def create_task(coroutine, update=None):
+        task = asyncio.ensure_future(coroutine)
+        if scheduled is not None:
+            scheduled.append(task)
+        return task
+
+    application = SimpleNamespace(
+        bot_data={
+            "projects": ProjectCatalog([PROJECT]),
+            "project_state": state,
+            "git_service": git_service,
+            "copilot_service": copilot_service,
+            "project_locks": {},
+        },
+        create_task=create_task,
+    )
+    return SimpleNamespace(application=application, args=[])
+
+
+def _reply_update(text, reply_to_id):
+    message = SimpleNamespace(
+        text=text,
+        reply_to_message=SimpleNamespace(message_id=reply_to_id),
+        reply_text=AsyncMock(return_value=SimpleNamespace(message_id=500)),
+    )
+    return SimpleNamespace(effective_user=SimpleNamespace(id=1234), effective_message=message)
+
+
+def test_copilot_question_pauses_task_and_releases_the_project(tmp_path):
+    state = ProjectState(tmp_path / "state.sqlite3")
+    state.add_pending_task("a1b2c3d4", 1234, "backend", "Exportar dados", "copilot/task", "sid")
+    task = state.get_task("a1b2c3d4", 1234, "backend")
+    message = SimpleNamespace(reply_text=AsyncMock(return_value=SimpleNamespace(message_id=77)))
+    git_service = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("copilot/task", ())),
+        workspace_path=Mock(return_value=tmp_path),
+        workspace_fingerprint=Mock(return_value="fp"),
+    )
+    copilot_service = SimpleNamespace(
+        run_task=AsyncMock(return_value=CopilotResult("", False, "Usar JSON ou XML?"))
+    )
+    context = _flow_context(state, git_service, copilot_service)
+
+    async def execute():
+        lock = asyncio.Lock()
+        await lock.acquire()
+        await _run_copilot_task(context, message, task, PROJECT, "auto", lock)
+        assert not lock.locked()
+
+    asyncio.run(execute())
+
+    saved = state.get_task("a1b2c3d4", 1234, "backend")
+    assert saved.status == "awaiting_input"
+    assert saved.pending_question == "Usar JSON ou XML?"
+    assert saved.awaiting_fingerprint == "fp"
+    assert saved.question_message_id == 77
+    assert copilot_service.run_task.await_args.kwargs["session_id"] == "sid"
+    sent = message.reply_text.await_args.args[0]
+    assert "Usar JSON ou XML?" in sent and "1/7" in sent and "reply" in sent
+
+
+def test_reply_to_question_resumes_task_once_with_the_answer(tmp_path):
+    state = _awaiting_state(tmp_path)
+    git_service = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("copilot/task", ("model.py",))),
+        workspace_path=Mock(return_value=tmp_path),
+        workspace_fingerprint=Mock(return_value="fp"),
+    )
+    copilot_service = SimpleNamespace(
+        run_task=AsyncMock(return_value=CopilotResult("Implementado com JSON.", False))
+    )
+    scheduled = []
+    context = _flow_context(state, git_service, copilot_service, scheduled)
+    first = _reply_update("JSON", 77)
+    duplicate = _reply_update("XML", 77)
+
+    async def execute():
+        await unknown_message(first, context)
+        await asyncio.gather(*scheduled)
+        await unknown_message(duplicate, context)
+
+    asyncio.run(execute())
+
+    assert state.get_task_status("a1b2c3d4") == "completed"
+    kwargs = copilot_service.run_task.await_args.kwargs
+    assert kwargs["clarifications"] == (Clarification("Usar JSON ou XML?", "JSON"),)
+    assert kwargs["remaining_questions"] == 6
+    copilot_service.run_task.assert_awaited_once()
+    replies = [call.args[0] for call in first.effective_message.reply_text.await_args_list]
+    assert "Retomando a tarefa a1b2c3d4" in replies[0]
+    assert "Tarefa a1b2c3d4 concluída" in replies[1]
+    assert "já foi respondida" in duplicate.effective_message.reply_text.await_args.args[0]
+
+
+def test_reply_is_rejected_when_the_workspace_changed_while_waiting(tmp_path):
+    state = _awaiting_state(tmp_path)
+    git_service = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("copilot/task", ("model.py",))),
+        workspace_fingerprint=Mock(return_value="changed"),
+    )
+    copilot_service = SimpleNamespace(run_task=AsyncMock())
+    context = _flow_context(state, git_service, copilot_service)
+    update = _reply_update("JSON", 77)
+
+    asyncio.run(unknown_message(update, context))
+
+    assert state.get_task_status("a1b2c3d4") == "awaiting_input"
+    copilot_service.run_task.assert_not_awaited()
+    assert not context.application.bot_data["project_locks"]["backend"].locked()
+    assert "/cancelar" in update.effective_message.reply_text.await_args.args[0]
+
+
+def test_question_after_the_round_limit_fails_the_task(tmp_path):
+    state = _awaiting_state(tmp_path, clarifications=6)
+    git_service = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("copilot/task", ())),
+        workspace_path=Mock(return_value=tmp_path),
+        workspace_fingerprint=Mock(return_value="fp"),
+    )
+    copilot_service = SimpleNamespace(
+        run_task=AsyncMock(return_value=CopilotResult("", False, "Mais uma dúvida?"))
+    )
+    scheduled = []
+    context = _flow_context(state, git_service, copilot_service, scheduled)
+    update = _reply_update("JSON", 77)
+
+    async def execute():
+        await unknown_message(update, context)
+        await asyncio.gather(*scheduled)
+
+    asyncio.run(execute())
+
+    assert copilot_service.run_task.await_args.kwargs["remaining_questions"] == 0
+    assert state.get_task_status("a1b2c3d4") == "failed"
+    assert "após 7 perguntas" in update.effective_message.reply_text.await_args.args[0]
+
+
+def test_alter_is_blocked_while_a_question_is_pending(tmp_path):
+    state = _awaiting_state(tmp_path)
+    git_service = SimpleNamespace(prepare_task_branch=Mock())
+    context = _flow_context(state, git_service)
+    context.args = ["Outra", "tarefa"]
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1234), effective_message=message)
+
+    asyncio.run(alter_command(update, context))
+
+    git_service.prepare_task_branch.assert_not_called()
+    assert "aguarda sua resposta" in message.reply_text.await_args.args[0]
+
+
+def test_cancel_requires_confirmation_then_discards_the_task(tmp_path):
+    state = _awaiting_state(tmp_path)
+    git_service = SimpleNamespace(
+        status=Mock(return_value=RepositoryStatus("copilot/task", ("model.py",))),
+        discard_task_changes=Mock(),
+    )
+    context = _flow_context(state, git_service)
+    message = SimpleNamespace(reply_text=AsyncMock())
+    user = SimpleNamespace(id=1234)
+    command_update = SimpleNamespace(effective_user=user, effective_message=message)
+
+    def callback(data):
+        query = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock())
+        return query, SimpleNamespace(effective_user=user, callback_query=query)
+
+    async def execute():
+        await cancel_command(command_update, context)
+        _, keep_update = callback("task:keep:a1b2c3d4")
+        await cancel_task_callback(keep_update, context)
+        assert state.get_task_status("a1b2c3d4") == "awaiting_input"
+        git_service.discard_task_changes.assert_not_called()
+        discard_query, discard_update = callback("task:discard:a1b2c3d4")
+        await cancel_task_callback(discard_update, context)
+        return discard_query
+
+    discard_query = asyncio.run(execute())
+
+    prompt = message.reply_text.await_args
+    assert "model.py" in prompt.args[0]
+    assert prompt.kwargs["reply_markup"] is not None
+    git_service.discard_task_changes.assert_called_once_with(PROJECT, "copilot/task")
+    assert state.get_task_status("a1b2c3d4") == "cancelled"
+    assert "cancelada" in discard_query.edit_message_text.await_args.args[0]
+    late_reply = _reply_update("JSON", 77)
+    asyncio.run(unknown_message(late_reply, context))
+    assert "não está mais" in late_reply.effective_message.reply_text.await_args.args[0]

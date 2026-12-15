@@ -142,6 +142,41 @@ def test_workspace_fingerprint_changes_for_tracked_and_untracked_files(tmp_path)
     assert tracked_change != untracked_change
 
 
+def test_discard_task_changes_restores_base_branch_and_keeps_task_branch(tmp_path):
+    repository_url = _create_local_remote(tmp_path)
+    project = Project("backend", "Carmelo", repository_url)
+    service = GitService(tmp_path / "workspaces")
+    _, branch = service.prepare_task_branch(project, "Tarefa abandonada")
+    checkout = tmp_path / "workspaces" / "backend"
+    (checkout / ".git" / "info" / "exclude").write_text("ignored/\n", encoding="utf-8")
+    (checkout / "staged.txt").write_text("staged\n", encoding="utf-8")
+    _git(["add", "staged.txt"], checkout)
+    (checkout / "README.md").write_text("changed\n", encoding="utf-8")
+    (checkout / "new-dir").mkdir()
+    (checkout / "new-dir" / "file.txt").write_text("new\n", encoding="utf-8")
+    (checkout / "ignored").mkdir()
+    (checkout / "ignored" / "cache.txt").write_text("keep\n", encoding="utf-8")
+
+    with pytest.raises(GitOperationError, match="não corresponde"):
+        service.discard_task_changes(project, "copilot/outra")
+    service.discard_task_changes(project, branch)
+
+    status = service.status(project)
+    assert status.branch == "main"
+    assert (checkout / "README.md").read_text(encoding="utf-8") == "initial\n"
+    assert not (checkout / "new-dir").exists()
+    assert not (checkout / "staged.txt").exists()
+    assert (checkout / "ignored" / "cache.txt").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list", branch],
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert branch in branches
+
+
 def test_commit_and_push_requires_approval_ready_changes_and_blocks_env_files(tmp_path):
     repository_url = _create_local_remote(tmp_path)
     project = Project("backend", "Carmelo", repository_url)

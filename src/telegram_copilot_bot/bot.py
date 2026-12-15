@@ -3,10 +3,13 @@ import logging
 import os
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -36,12 +39,17 @@ from telegram_copilot_bot.validation_service import (
 logger = logging.getLogger(__name__)
 DEFAULT_PROJECT_ALIAS = "backend"
 MAX_TELEGRAM_MESSAGE_LENGTH = 3900
+MAX_CLARIFICATION_ROUNDS = 7
+MAX_ANSWER_LENGTH = 2000
+CANCELLABLE_TASK_STATUSES = {"awaiting_input", "failed", "interrupted"}
 BOT_COMMANDS = [
     BotCommand("start", "Iniciar o bot"),
     BotCommand("help", "Mostrar os comandos"),
     BotCommand("status", "Ver o projeto ativo"),
     BotCommand("projeto", "Listar ou selecionar um projeto"),
+    BotCommand("ask", "Perguntar sobre a branch atual"),
     BotCommand("alterar", "Solicitar uma alteração"),
+    BotCommand("cancelar", "Descartar a tarefa não concluída"),
     BotCommand("diff", "Consultar o diff"),
     BotCommand("testar", "Executar testes"),
     BotCommand("pr", "Criar um Pull Request"),
@@ -64,7 +72,7 @@ def build_application(
     application = (
         Application.builder()
         .token(settings.telegram_bot_token)
-        .post_init(_publish_commands)
+        .post_init(_post_init)
         .build()
     )
     application.bot_data["projects"] = projects
@@ -86,7 +94,9 @@ def build_application(
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("projeto", project_command))
+    application.add_handler(CommandHandler("ask", ask_command))
     application.add_handler(CommandHandler("alterar", alter_command))
+    application.add_handler(CommandHandler("cancelar", cancel_command))
     application.add_handler(CommandHandler("diff", diff_command))
     application.add_handler(CommandHandler("modelo", model_command))
     application.add_handler(CommandHandler("modelos", models_command))
@@ -96,13 +106,71 @@ def build_application(
     application.add_handler(
         CallbackQueryHandler(pr_approval_callback, pattern=r"^pr:(approve|cancel):[a-f0-9]{8}$")
     )
+    application.add_handler(
+        CallbackQueryHandler(cancel_task_callback, pattern=r"^task:(discard|keep):[a-f0-9]{8}$")
+    )
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_message))
     application.add_error_handler(error_handler)
     return application
 
 
+async def _post_init(application: Application) -> None:
+    await _publish_commands(application)
+    await _deliver_pending_questions(application)
+
+
 async def _publish_commands(application: Application) -> None:
     await application.bot.set_my_commands(BOT_COMMANDS)
+
+
+async def _deliver_pending_questions(application: Application) -> None:
+    """Sends questions that were saved but never delivered (e.g. bot restarted)."""
+    state: ProjectState = application.bot_data["project_state"]
+    try:
+        tasks = state.list_undelivered_questions()
+    except sqlite3.Error:
+        logger.error("Could not load pending Copilot questions")
+        return
+    for task in tasks:
+        if task.telegram_user_id is None:
+            continue
+        try:
+            sent = await application.bot.send_message(
+                chat_id=task.telegram_user_id,
+                text=_question_text(task),
+            )
+            state.set_question_message(task.task_id, sent.message_id)
+        except (TelegramError, sqlite3.Error, KeyError):
+            logger.warning("Could not deliver pending question for task %s", task.task_id)
+
+
+def _question_text(task: PendingTask) -> str:
+    # Questions are capped at MAX_QUESTION_LENGTH, so the text fits one Telegram message.
+    round_number = len(task.clarifications) + 1
+    return (
+        f"Pergunta do Copilot — tarefa {task.task_id} ({task.project_alias}), "
+        f"{round_number}/{MAX_CLARIFICATION_ROUNDS}:\n\n"
+        f"{task.pending_question}\n\n"
+        "Responda a ESTA mensagem (reply) para continuar a tarefa, ou use /cancelar "
+        f"com o projeto {task.project_alias} ativo para descartá-la."
+    )
+
+
+async def _send_question(message, state: ProjectState, task: PendingTask) -> None:
+    try:
+        sent = await message.reply_text(_question_text(task))
+        state.set_question_message(task.task_id, sent.message_id)
+    except (TelegramError, sqlite3.Error, KeyError):
+        logger.warning(
+            "Question for task %s was saved but not delivered; it will be resent",
+            task.task_id,
+        )
+
+
+async def _acknowledge_command(message, command: str) -> None:
+    await message.reply_text(
+        f"Recebi sua solicitação para /{command}. Estou processando."
+    )
 
 
 async def _authorize_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -133,13 +201,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/status — ver o projeto ativo\n"
             "/projeto — listar projetos\n"
             "/projeto <alias> — alternar projeto\n"
+            "/ask <pergunta> — perguntar sobre a branch atual sem alterar arquivos\n"
             "/alterar <tarefa> — preparar branch para uma alteração\n"
+            "/cancelar — descartar a tarefa aguardando resposta, com falha ou interrompida\n"
             "/diff — consultar as alterações locais\n"
             "/testar — detectar e executar testes/lint\n"
             "/pr — revisar e aprovar commit, push e Pull Request\n"
             "/publish_bot — atualizar e reiniciar o bot pela branch padrão integrada\n"
             "/modelo — consultar ou selecionar o modelo Copilot\n"
-            "/modelos — instruções para listar modelos disponíveis"
+            "/modelos — instruções para listar modelos disponíveis\n\n"
+            "Se o Copilot tiver uma dúvida durante /alterar, ele envia uma pergunta: "
+            "responda a ela usando reply na mensagem da pergunta."
         )
     logger.info("Handled /help")
 
@@ -184,9 +256,22 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"Alterações locais:\n{changes}\n"
         f"Modelo Copilot: {model_id}"
     )
-    if len(status_text) > MAX_TELEGRAM_MESSAGE_LENGTH:
-        status_text = status_text[:MAX_TELEGRAM_MESSAGE_LENGTH - 50] + "\n… lista truncada."
+    if len(status_text) > MAX_TELEGRAM_MESSAGE_LENGTH - 200:
+        status_text = status_text[:MAX_TELEGRAM_MESSAGE_LENGTH - 250] + "\n… lista truncada."
+    latest_task = state.get_latest_task(user.id, project.alias)
+    awaiting_task = (
+        latest_task
+        if latest_task is not None and latest_task.status == "awaiting_input"
+        else None
+    )
+    if awaiting_task is not None:
+        status_text += (
+            f"\nTarefa {awaiting_task.task_id} aguarda sua resposta: responda (reply) à "
+            "pergunta do Copilot ou use /cancelar."
+        )
     await message.reply_text(status_text)
+    if awaiting_task is not None and awaiting_task.question_message_id is None:
+        await _send_question(message, state, awaiting_task)
     logger.info("Handled /status for project %s", project.alias)
 
 
@@ -195,6 +280,8 @@ async def project_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     message = update.effective_message
     if user is None or message is None:
         return
+
+    await _acknowledge_command(message, "projeto")
 
     catalog: ProjectCatalog = context.application.bot_data["projects"]
     state: ProjectState = context.application.bot_data["project_state"]
@@ -230,11 +317,119 @@ async def project_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     logger.info("Selected project %s", project.alias)
 
 
+async def ask_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None:
+        return
+
+    question = " ".join(context.args).strip()
+    if not question:
+        await message.reply_text("Use /ask <pergunta sobre o projeto ativo>.")
+        return
+
+    catalog: ProjectCatalog = context.application.bot_data["projects"]
+    state: ProjectState = context.application.bot_data["project_state"]
+    git_service: GitService = context.application.bot_data["git_service"]
+    project = catalog.get(state.get_active_alias(user.id, DEFAULT_PROJECT_ALIAS))
+    if project is None:
+        await message.reply_text("O projeto ativo não existe na configuração.")
+        return
+
+    project_locks: dict[str, asyncio.Lock] = context.application.bot_data["project_locks"]
+    project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
+    if project_lock.locked():
+        await message.reply_text(f"O projeto {project.alias} está ocupado. Tente novamente depois.")
+        return
+
+    await project_lock.acquire()
+    try:
+        repository_status = await asyncio.to_thread(git_service.status, project)
+        workspace = git_service.workspace_path(project)
+    except GitOperationError as exc:
+        project_lock.release()
+        await message.reply_text(f"Não foi possível consultar a branch atual: {exc}")
+        return
+
+    model_id = state.get_model(user.id)
+    try:
+        context.application.create_task(
+            _run_copilot_question(
+                context,
+                message,
+                project,
+                workspace,
+                repository_status.branch,
+                question,
+                model_id,
+                project_lock,
+            ),
+            update=update,
+        )
+    except RuntimeError:
+        project_lock.release()
+        await message.reply_text("O bot não conseguiu iniciar a consulta ao Copilot.")
+        return
+
+    await message.reply_text(
+        f"Consultando {project.alias} na branch {repository_status.branch}. "
+        "A consulta é somente leitura."
+    )
+    logger.info("Started project question for %s on branch %s", project.alias, repository_status.branch)
+
+
+async def _run_copilot_question(
+    context: ContextTypes.DEFAULT_TYPE,
+    message,
+    project: Project,
+    workspace: Path,
+    branch_name: str,
+    question: str,
+    model_id: str,
+    project_lock: asyncio.Lock,
+) -> None:
+    git_service: GitService = context.application.bot_data["git_service"]
+    copilot_service: CopilotService = context.application.bot_data["copilot_service"]
+    try:
+        repository_status = await asyncio.to_thread(git_service.status, project)
+        if repository_status.branch != branch_name:
+            raise GitOperationError(
+                "A branch mudou antes da consulta. Execute /ask novamente na branch desejada."
+            )
+        result = await copilot_service.ask_question(
+            workspace,
+            question,
+            model_id,
+            branch_name,
+        )
+        repository_status = await asyncio.to_thread(git_service.status, project)
+        if repository_status.branch != branch_name:
+            raise GitOperationError(
+                "A branch mudou durante a consulta; a resposta foi descartada."
+            )
+
+        answer = result.output or "O Copilot não retornou uma resposta."
+        if result.truncated:
+            answer = "[Início da resposta truncado.]\n" + answer
+        response = (
+            f"Resposta sobre {project.alias} — branch {branch_name}:\n\n{answer}"
+        )
+        await message.reply_text(response[:MAX_TELEGRAM_MESSAGE_LENGTH])
+        logger.info("Answered project question for %s on branch %s", project.alias, branch_name)
+    except (GitOperationError, CopilotExecutionError) as exc:
+        await message.reply_text(f"Não foi possível responder sobre o projeto: {exc}")
+        logger.warning("Project question failed for %s", project.alias)
+    finally:
+        project_lock.release()
+
+
 async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.effective_message
     if user is None or message is None:
         return
+
+    await _acknowledge_command(message, "testar")
 
     catalog: ProjectCatalog = context.application.bot_data["projects"]
     state: ProjectState = context.application.bot_data["project_state"]
@@ -340,6 +535,7 @@ async def publish_bot_command(
     message = update.effective_message
     if message is None:
         return
+    await _acknowledge_command(message, "publish_bot")
     if context.args:
         await message.reply_text(
             "Use /publish_bot sem parâmetros. O comando publica somente a branch padrão integrada."
@@ -639,6 +835,8 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if user is None or message is None:
         return
 
+    await _acknowledge_command(message, "alterar")
+
     request_text = " ".join(context.args).strip()
     if not request_text:
         await message.reply_text("Uso: /alterar <descreva a alteração desejada>")
@@ -654,6 +852,14 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     project = catalog.get(state.get_active_alias(user.id, DEFAULT_PROJECT_ALIAS))
     if project is None:
         await message.reply_text("O projeto ativo não existe na configuração.")
+        return
+
+    latest_task = state.get_latest_task(user.id, project.alias)
+    if latest_task is not None and latest_task.status == "awaiting_input":
+        await message.reply_text(
+            f"A tarefa {latest_task.task_id} em {project.alias} aguarda sua resposta. "
+            "Responda (reply) à pergunta do Copilot ou use /cancelar antes de iniciar outra."
+        )
         return
 
     project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
@@ -677,6 +883,7 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             logger.warning("Task branch preparation failed for project %s", project.alias)
             return
 
+        session_id = str(uuid4())
         try:
             state.add_pending_task(
                 task_id,
@@ -684,6 +891,7 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 project.alias,
                 request_text,
                 branch_name,
+                session_id,
             )
         except sqlite3.Error:
             logger.error("Task %s branch created but task state could not be saved", task_id)
@@ -693,7 +901,14 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
 
-        task = PendingTask(task_id, project.alias, request_text, branch_name)
+        task = PendingTask(
+            task_id,
+            project.alias,
+            request_text,
+            branch_name,
+            copilot_session_id=session_id,
+            telegram_user_id=user.id,
+        )
         model_id = state.get_model(user.id)
         try:
             context.application.create_task(
@@ -741,13 +956,14 @@ async def _run_copilot_task(
         await _reply_task_error(message, "Não foi possível atualizar o estado local da tarefa.")
         return
 
+    resumed = bool(task.clarifications)
     try:
         repository_status = await asyncio.to_thread(git_service.status, project)
         if repository_status.branch != task.branch_name:
             raise GitOperationError(
                 "A branch ativa mudou antes da execução. Nenhuma alteração foi solicitada ao Copilot."
             )
-        if repository_status.changes:
+        if repository_status.changes and not resumed:
             raise GitOperationError(
                 "O checkout recebeu alterações locais antes da execução. Revise-as e tente novamente."
             )
@@ -756,13 +972,34 @@ async def _run_copilot_task(
             git_service.workspace_path(project),
             task.request_text,
             model_id,
+            session_id=task.copilot_session_id,
+            clarifications=task.clarifications,
+            remaining_questions=MAX_CLARIFICATION_ROUNDS - len(task.clarifications),
         )
+        if result.question is not None:
+            if len(task.clarifications) >= MAX_CLARIFICATION_ROUNDS:
+                raise CopilotExecutionError(
+                    f"o Copilot ainda tinha dúvidas após {MAX_CLARIFICATION_ROUNDS} perguntas. "
+                    "As alterações parciais foram mantidas; use /cancelar para descartá-las e "
+                    "refaça a solicitação com mais detalhes.\n\n"
+                    f"Última dúvida: {result.question}"
+                )
+            repository_status = await asyncio.to_thread(git_service.status, project)
+            if repository_status.branch != task.branch_name:
+                raise GitOperationError(
+                    "A branch ativa mudou durante a execução; a pergunta do Copilot foi descartada."
+                )
+            fingerprint = await asyncio.to_thread(git_service.workspace_fingerprint, project)
     except (GitOperationError, CopilotExecutionError) as exc:
         try:
             state.set_task_status(task.task_id, "failed")
         except sqlite3.Error:
             logger.error("Could not mark Copilot task %s as failed", task.task_id)
-        await _reply_task_error(message, f"A tarefa falhou: {exc}")
+        await _reply_task_error(
+            message,
+            f"A tarefa falhou: {exc}\nRevise com /status e /diff; /cancelar descarta as "
+            "alterações da tarefa.",
+        )
         logger.warning("Copilot task %s failed", task.task_id)
         return
     except asyncio.CancelledError:
@@ -772,6 +1009,32 @@ async def _run_copilot_task(
             logger.error("Could not mark cancelled Copilot task %s as failed", task.task_id)
         raise
     else:
+        if result.question is not None:
+            try:
+                state.set_awaiting_input(task.task_id, result.question, fingerprint)
+            except (sqlite3.Error, KeyError):
+                logger.error("Could not save question for Copilot task %s", task.task_id)
+                try:
+                    state.set_task_status(task.task_id, "failed")
+                except sqlite3.Error:
+                    pass
+                await _reply_task_error(
+                    message,
+                    "O Copilot fez uma pergunta, mas não foi possível salvá-la. A tarefa foi "
+                    "encerrada; use /cancelar para descartar as alterações parciais.",
+                )
+                return
+            waiting_task = replace(
+                task,
+                status="awaiting_input",
+                pending_question=result.question,
+                awaiting_fingerprint=fingerprint,
+                question_message_id=None,
+            )
+            await _send_question(message, state, waiting_task)
+            logger.info("Copilot task %s is awaiting user input", task.task_id)
+            return
+
         try:
             state.set_task_status(task.task_id, "completed")
         except sqlite3.Error:
@@ -785,7 +1048,7 @@ async def _run_copilot_task(
 
         summary = result.output or "O Copilot concluiu sem apresentar um resumo."
         if result.truncated:
-            summary += "\n[Saída do Copilot truncada.]"
+            summary = "[Início da saída do Copilot truncado.]\n" + summary
         response = f"Tarefa {task.task_id} concluída.\n{summary}\nUse /diff para revisar."
         await message.reply_text(response[:MAX_TELEGRAM_MESSAGE_LENGTH])
         logger.info("Completed Copilot task %s for project %s", task.task_id, project.alias)
@@ -833,8 +1096,253 @@ async def diff_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_message is not None:
-        await update.effective_message.reply_text("Use /help para consultar os comandos.")
+    message = update.effective_message
+    if message is None:
+        return
+    reply_to = getattr(message, "reply_to_message", None)
+    user = update.effective_user
+    if reply_to is not None and user is not None:
+        state: ProjectState = context.application.bot_data["project_state"]
+        task = state.get_task_by_question_message(user.id, reply_to.message_id)
+        if task is None:
+            await message.reply_text(
+                "Esta mensagem não é uma pergunta pendente do Copilot. Para continuar uma "
+                "tarefa, responda (reply) à pergunta mais recente. Use /help para os comandos."
+            )
+            return
+        await _answer_copilot_question(update, context, message, user.id, task, reply_to.message_id)
+        return
+    await message.reply_text("Use /help para consultar os comandos.")
+
+
+async def _answer_copilot_question(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message,
+    user_id: int,
+    task: PendingTask,
+    question_message_id: int,
+) -> None:
+    if task.status != "awaiting_input":
+        await message.reply_text(
+            f"Esta pergunta da tarefa {task.task_id} já foi respondida ou não está mais "
+            "pendente."
+        )
+        return
+    answer = (getattr(message, "text", None) or "").strip()
+    if not answer:
+        await message.reply_text("Envie a resposta em texto, respondendo à pergunta.")
+        return
+    if len(answer) > MAX_ANSWER_LENGTH:
+        await message.reply_text(
+            f"A resposta deve ter no máximo {MAX_ANSWER_LENGTH} caracteres. "
+            "A pergunta continua pendente."
+        )
+        return
+
+    catalog: ProjectCatalog = context.application.bot_data["projects"]
+    state: ProjectState = context.application.bot_data["project_state"]
+    git_service: GitService = context.application.bot_data["git_service"]
+    project_locks: dict[str, asyncio.Lock] = context.application.bot_data["project_locks"]
+    project = catalog.get(task.project_alias)
+    if project is None:
+        await message.reply_text("O projeto desta tarefa não existe mais na configuração.")
+        return
+
+    project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
+    if project_lock.locked():
+        await message.reply_text(
+            f"O projeto {project.alias} está ocupado. A pergunta continua pendente; "
+            "responda novamente quando ele estiver livre."
+        )
+        return
+
+    await project_lock.acquire()
+    lock_transferred = False
+    try:
+        try:
+            repository_status = await asyncio.to_thread(git_service.status, project)
+            fingerprint = await asyncio.to_thread(git_service.workspace_fingerprint, project)
+        except GitOperationError as exc:
+            await message.reply_text(
+                f"Não foi possível verificar o checkout: {exc}\nA pergunta continua pendente."
+            )
+            return
+        if (
+            repository_status.branch != task.branch_name
+            or fingerprint != task.awaiting_fingerprint
+        ):
+            await message.reply_text(
+                f"O checkout de {project.alias} mudou desde a pergunta (branch ou arquivos). "
+                "A tarefa não foi retomada para não sobrescrever essas alterações. "
+                "Use /cancelar para descartá-la."
+            )
+            logger.warning("Workspace changed while task %s awaited input", task.task_id)
+            return
+
+        try:
+            claimed = state.claim_answer(task.task_id, user_id, question_message_id, answer)
+        except sqlite3.Error:
+            await message.reply_text(
+                "Não foi possível registrar a resposta. A pergunta continua pendente."
+            )
+            return
+        if claimed is None:
+            await message.reply_text(
+                "Esta pergunta já foi respondida ou não está mais pendente."
+            )
+            return
+
+        model_id = state.get_model(user_id)
+        try:
+            context.application.create_task(
+                _run_copilot_task(context, message, claimed, project, model_id, project_lock),
+                update=update,
+            )
+        except RuntimeError:
+            try:
+                state.set_task_status(task.task_id, "failed")
+            except sqlite3.Error:
+                logger.error("Could not mark task %s as failed", task.task_id)
+            await message.reply_text("O bot não conseguiu retomar a tarefa do Copilot.")
+            return
+        lock_transferred = True
+        await message.reply_text(
+            f"Resposta registrada ({len(claimed.clarifications)}/{MAX_CLARIFICATION_ROUNDS}). "
+            f"Retomando a tarefa {task.task_id} em {project.alias}."
+        )
+        logger.info("Resumed Copilot task %s after user input", task.task_id)
+    finally:
+        if not lock_transferred:
+            project_lock.release()
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None:
+        return
+
+    catalog: ProjectCatalog = context.application.bot_data["projects"]
+    state: ProjectState = context.application.bot_data["project_state"]
+    git_service: GitService = context.application.bot_data["git_service"]
+    project_locks: dict[str, asyncio.Lock] = context.application.bot_data["project_locks"]
+    project = catalog.get(state.get_active_alias(user.id, DEFAULT_PROJECT_ALIAS))
+    if project is None:
+        await message.reply_text("O projeto ativo não existe na configuração.")
+        return
+
+    task = state.get_latest_task(user.id, project.alias)
+    if task is None or task.status not in CANCELLABLE_TASK_STATUSES:
+        detail = f" A tarefa mais recente está como '{task.status}'." if task else ""
+        await message.reply_text(
+            f"Não há tarefa aguardando resposta, com falha ou interrompida em {project.alias}."
+            + detail
+        )
+        return
+
+    project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
+    if project_lock.locked():
+        await message.reply_text(f"O projeto {project.alias} está ocupado. Tente novamente depois.")
+        return
+
+    try:
+        repository_status = await asyncio.to_thread(git_service.status, project)
+    except GitOperationError as exc:
+        await message.reply_text(f"Não foi possível consultar o checkout: {exc}")
+        return
+    if repository_status.branch != task.branch_name:
+        await message.reply_text(
+            f"A branch ativa ({repository_status.branch}) não corresponde à tarefa "
+            f"{task.task_id} ({task.branch_name}). Nada foi descartado."
+        )
+        return
+
+    changes = "\n".join(f"  {item}" for item in repository_status.changes[:15])
+    if len(repository_status.changes) > 15:
+        changes += f"\n  … e mais {len(repository_status.changes) - 15} arquivo(s)"
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Descartar alterações",
+                    callback_data=f"task:discard:{task.task_id}",
+                ),
+                InlineKeyboardButton("Manter", callback_data=f"task:keep:{task.task_id}"),
+            ]
+        ]
+    )
+    text = (
+        f"Cancelar a tarefa {task.task_id} ({task.status}) em {project.alias}?\n"
+        f"Todas as alterações não commitadas na branch {task.branch_name} serão descartadas "
+        "(arquivos ignorados pelo Git são mantidos) e o checkout voltará para "
+        f"{project.base_branch}. A branch da tarefa será mantida.\n"
+        f"Arquivos:\n{changes or '  nenhuma alteração local'}"
+    )
+    await message.reply_text(text[:MAX_TELEGRAM_MESSAGE_LENGTH], reply_markup=keyboard)
+
+
+async def cancel_task_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if query is None or user is None or not query.data:
+        return
+
+    match = re.fullmatch(r"task:(discard|keep):([a-f0-9]{8})", query.data)
+    if match is None:
+        await query.answer("Solicitação inválida.", show_alert=True)
+        return
+    action, task_id = match.groups()
+    if action == "keep":
+        await query.answer("Tarefa mantida.")
+        await query.edit_message_text(f"Tarefa {task_id} mantida; nada foi descartado.")
+        return
+
+    catalog: ProjectCatalog = context.application.bot_data["projects"]
+    state: ProjectState = context.application.bot_data["project_state"]
+    git_service: GitService = context.application.bot_data["git_service"]
+    project_locks: dict[str, asyncio.Lock] = context.application.bot_data["project_locks"]
+    task = None
+    for candidate in catalog.projects:
+        task = state.get_task(task_id, user.id, candidate.alias)
+        if task is not None:
+            break
+    project = catalog.get(task.project_alias) if task is not None else None
+    if task is None or project is None:
+        await query.answer("Tarefa não encontrada para este usuário.", show_alert=True)
+        return
+
+    project_lock = project_locks.setdefault(project.alias, asyncio.Lock())
+    if project_lock.locked():
+        await query.answer("O projeto está ocupado; tente novamente depois.", show_alert=True)
+        return
+    await project_lock.acquire()
+    try:
+        task = state.get_task(task_id, user.id, project.alias)
+        if task is None or task.status not in CANCELLABLE_TASK_STATUSES:
+            await query.answer("Esta tarefa não pode mais ser cancelada.", show_alert=True)
+            return
+        await query.answer("Descartando alterações…")
+        try:
+            await asyncio.to_thread(git_service.discard_task_changes, project, task.branch_name)
+        except GitOperationError as exc:
+            await query.edit_message_text(f"Não foi possível cancelar a tarefa: {exc}")
+            return
+        try:
+            state.set_task_status(task_id, "cancelled")
+        except sqlite3.Error:
+            logger.error("Task %s changes were discarded but status was not saved", task_id)
+            await query.edit_message_text(
+                "As alterações foram descartadas, mas o estado da tarefa não pôde ser salvo."
+            )
+            return
+        await query.edit_message_text(
+            f"Tarefa {task_id} cancelada. Alterações descartadas; {project.alias} está na "
+            f"branch {project.base_branch}. A branch {task.branch_name} foi mantida."
+        )
+        logger.info("Cancelled task %s in project %s", task_id, project.alias)
+    finally:
+        project_lock.release()
 
 
 async def error_handler(

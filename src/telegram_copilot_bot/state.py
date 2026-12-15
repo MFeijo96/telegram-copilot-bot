@@ -1,6 +1,13 @@
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Clarification:
+    question: str
+    answer: str
 
 
 @dataclass(frozen=True)
@@ -13,6 +20,38 @@ class PendingTask:
     validation_status: str = "not_run"
     pr_status: str = "none"
     validation_fingerprint: str | None = None
+    copilot_session_id: str | None = None
+    pending_question: str | None = None
+    question_message_id: int | None = None
+    awaiting_fingerprint: str | None = None
+    clarifications: tuple[Clarification, ...] = ()
+    telegram_user_id: int | None = None
+
+
+TASK_STATUSES = {
+    "pending",
+    "running",
+    "awaiting_input",
+    "completed",
+    "failed",
+    "interrupted",
+    "cancelled",
+}
+_TASK_COLUMNS = """
+    task_id, project_alias, request_text, branch_name, status,
+    validation_status, pr_status, validation_fingerprint, copilot_session_id,
+    pending_question, question_message_id, awaiting_fingerprint, clarifications,
+    telegram_user_id
+"""
+
+
+def _task_from_row(row) -> PendingTask:
+    (*leading, raw_clarifications, telegram_user_id) = row
+    clarifications = tuple(
+        Clarification(str(item["question"]), str(item["answer"]))
+        for item in json.loads(raw_clarifications or "[]")
+    )
+    return PendingTask(*leading, clarifications, telegram_user_id)
 
 
 class ProjectState:
@@ -66,6 +105,22 @@ class ProjectState:
                 "pr_status": (
                     "ALTER TABLE pending_tasks ADD COLUMN pr_status TEXT NOT NULL DEFAULT 'none'"
                 ),
+                "copilot_session_id": (
+                    "ALTER TABLE pending_tasks ADD COLUMN copilot_session_id TEXT"
+                ),
+                "pending_question": (
+                    "ALTER TABLE pending_tasks ADD COLUMN pending_question TEXT"
+                ),
+                "question_message_id": (
+                    "ALTER TABLE pending_tasks ADD COLUMN question_message_id INTEGER"
+                ),
+                "awaiting_fingerprint": (
+                    "ALTER TABLE pending_tasks ADD COLUMN awaiting_fingerprint TEXT"
+                ),
+                "clarifications": (
+                    "ALTER TABLE pending_tasks ADD COLUMN "
+                    "clarifications TEXT NOT NULL DEFAULT '[]'"
+                ),
             }
             for column, statement in migrations.items():
                 if column not in task_columns:
@@ -98,15 +153,24 @@ class ProjectState:
         project_alias: str,
         request_text: str,
         branch_name: str,
+        copilot_session_id: str | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO pending_tasks
-                    (task_id, telegram_user_id, project_alias, request_text, branch_name)
-                VALUES (?, ?, ?, ?, ?)
+                    (task_id, telegram_user_id, project_alias, request_text, branch_name,
+                     copilot_session_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, telegram_user_id, project_alias, request_text, branch_name),
+                (
+                    task_id,
+                    telegram_user_id,
+                    project_alias,
+                    request_text,
+                    branch_name,
+                    copilot_session_id,
+                ),
             )
 
     def get_next_pending_task(
@@ -130,9 +194,8 @@ class ProjectState:
     def get_latest_task(self, telegram_user_id: int, project_alias: str) -> PendingTask | None:
         with self._connect() as connection:
             row = connection.execute(
-                """
-                SELECT task_id, project_alias, request_text, branch_name, status,
-                       validation_status, pr_status, validation_fingerprint
+                f"""
+                SELECT {_TASK_COLUMNS}
                 FROM pending_tasks
                 WHERE telegram_user_id = ? AND project_alias = ?
                 ORDER BY rowid DESC
@@ -140,7 +203,7 @@ class ProjectState:
                 """,
                 (telegram_user_id, project_alias),
             ).fetchone()
-        return PendingTask(*row) if row else None
+        return _task_from_row(row) if row else None
 
     def get_task(
         self,
@@ -150,18 +213,47 @@ class ProjectState:
     ) -> PendingTask | None:
         with self._connect() as connection:
             row = connection.execute(
-                """
-                SELECT task_id, project_alias, request_text, branch_name, status,
-                       validation_status, pr_status, validation_fingerprint
+                f"""
+                SELECT {_TASK_COLUMNS}
                 FROM pending_tasks
                 WHERE task_id = ? AND telegram_user_id = ? AND project_alias = ?
                 """,
                 (task_id, telegram_user_id, project_alias),
             ).fetchone()
-        return PendingTask(*row) if row else None
+        return _task_from_row(row) if row else None
+
+    def get_task_by_question_message(
+        self,
+        telegram_user_id: int,
+        message_id: int,
+    ) -> PendingTask | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT {_TASK_COLUMNS}
+                FROM pending_tasks
+                WHERE telegram_user_id = ? AND question_message_id = ?
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (telegram_user_id, message_id),
+            ).fetchone()
+        return _task_from_row(row) if row else None
+
+    def list_undelivered_questions(self) -> list[PendingTask]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT {_TASK_COLUMNS}
+                FROM pending_tasks
+                WHERE status = 'awaiting_input' AND question_message_id IS NULL
+                ORDER BY rowid
+                """
+            ).fetchall()
+        return [_task_from_row(row) for row in rows]
 
     def set_task_status(self, task_id: str, status: str) -> None:
-        if status not in {"pending", "running", "completed", "failed", "interrupted"}:
+        if status not in TASK_STATUSES:
             raise ValueError(f"Invalid task status: {status}")
         with self._connect() as connection:
             cursor = connection.execute(
@@ -170,6 +262,86 @@ class ProjectState:
             )
             if cursor.rowcount != 1:
                 raise KeyError(f"Task not found: {task_id}")
+
+    def set_awaiting_input(self, task_id: str, question: str, fingerprint: str) -> None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE pending_tasks
+                SET status = 'awaiting_input',
+                    pending_question = ?,
+                    awaiting_fingerprint = ?,
+                    question_message_id = NULL
+                WHERE task_id = ? AND status = 'running'
+                """,
+                (question, fingerprint, task_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"Running task not found: {task_id}")
+
+    def set_question_message(self, task_id: str, message_id: int) -> None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE pending_tasks
+                SET question_message_id = ?
+                WHERE task_id = ? AND status = 'awaiting_input'
+                """,
+                (message_id, task_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"Task awaiting input not found: {task_id}")
+
+    def claim_answer(
+        self,
+        task_id: str,
+        telegram_user_id: int,
+        message_id: int,
+        answer: str,
+    ) -> PendingTask | None:
+        """Atomically records the answer and moves the task back to running.
+
+        Returns None when the question was already answered, cancelled or replaced.
+        """
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT pending_question, clarifications
+                FROM pending_tasks
+                WHERE task_id = ? AND telegram_user_id = ?
+                  AND status = 'awaiting_input' AND question_message_id = ?
+                """,
+                (task_id, telegram_user_id, message_id),
+            ).fetchone()
+            if row is None or not row[0]:
+                connection.rollback()
+                return None
+            history = json.loads(row[1] or "[]")
+            history.append({"question": row[0], "answer": answer})
+            connection.execute(
+                """
+                UPDATE pending_tasks
+                SET status = 'running',
+                    pending_question = NULL,
+                    awaiting_fingerprint = NULL,
+                    clarifications = ?
+                WHERE task_id = ?
+                """,
+                (json.dumps(history, ensure_ascii=False), task_id),
+            )
+            task_row = connection.execute(
+                f"SELECT {_TASK_COLUMNS} FROM pending_tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+        return _task_from_row(task_row)
 
     def set_validation_result(
         self,

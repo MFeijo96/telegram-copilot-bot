@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from telegram_copilot_bot.config import ConfigurationError, ProjectCatalog, load_settings
-from telegram_copilot_bot.state import ProjectState
+from telegram_copilot_bot.state import Clarification, ProjectState
 
 
 def test_project_catalog_loads_backend_and_mobile(tmp_path):
@@ -128,6 +128,30 @@ def test_state_migrates_existing_task_table_and_recovers_interrupted_work(tmp_pa
     assert recovered.validation_status == "unavailable"
     assert recovered.validation_fingerprint is None
     assert recovered.pr_status == "cancelled"
+
+
+def test_awaiting_question_survives_restart_and_accepts_a_single_answer(tmp_path):
+    database_path = tmp_path / "state.sqlite3"
+    state = ProjectState(database_path)
+    state.add_pending_task("task1234", 123, "backend", "Alterar código", "copilot/task", "sid")
+    state.set_task_status("task1234", "running")
+    state.set_awaiting_input("task1234", "Qual formato?", "fingerprint")
+
+    restarted = ProjectState(database_path)
+    assert restarted.recover_interrupted_tasks() == 0
+    assert [task.task_id for task in restarted.list_undelivered_questions()] == ["task1234"]
+    restarted.set_question_message("task1234", 77)
+    assert restarted.list_undelivered_questions() == []
+
+    assert restarted.claim_answer("task1234", 123, 76, "JSON") is None
+    claimed = restarted.claim_answer("task1234", 123, 77, "JSON")
+    assert claimed is not None
+    assert claimed.status == "running"
+    assert claimed.copilot_session_id == "sid"
+    assert claimed.pending_question is None
+    assert claimed.clarifications == (Clarification("Qual formato?", "JSON"),)
+    assert restarted.claim_answer("task1234", 123, 77, "XML") is None
+    assert restarted.get_task_by_question_message(123, 77).status == "running"
 
 
 def test_settings_load_telegram_credentials_from_env_file(tmp_path, monkeypatch):
