@@ -66,6 +66,7 @@ python -m telegram_copilot_bot.main
 - `/branch_switch <nome>` troca para uma branch local existente.
 - `/delete_all_branches` pede confirmação para excluir branches locais integradas.
 - `/alterar <tarefa>` inicia o Copilot na branch atual, preservando alterações anteriores. Perguntas são respondidas com reply.
+- `/agent [<nome>|off]` consulta, seleciona ou remove o agente do Copilot CLI (`--agent`, ex.: `ui-ux`, definido no repositório do projeto) usado por `/ask` e `/alterar`. `/agent_<nome> <tarefa>` executa um `/alterar` com aquele agente (ex.: `/agent_ui_ux ajuste o espaçamento do card`); sem texto, `/agent_<nome>` apenas seleciona o agente. Como o Telegram não aceita hífen em comandos, `_` no comando vira `-` no nome do agente (`ui_ux` → `ui-ux`). `/agent_ui_ux` está no menu (`BOT_COMMANDS`); para outros agentes, adicione um `BotCommand` correspondente.
 - `/commit` gera uma mensagem e cria um commit local.
 - `/cancelar` desfaz a última tarefa, preservando alterações anteriores, ou cancela sem desfazer.
 - `/testar` executa validações reconhecidas para a tarefa concluída mais recente.

@@ -66,6 +66,7 @@ def test_application_registers_authorization_before_commands(tmp_path):
         "ask",
         "status",
         "alterar",
+        "agent",
         "branch_create",
         "branch_switch",
         "delete_all_branches",
@@ -128,6 +129,7 @@ def test_ask_command_uses_the_active_branch_without_modifying_it(tmp_path):
         "Por que? em src/main.py?",
         "auto",
         "copilot/current",
+        agent=None,
     )
     assert git_service.status.call_count == 3
     assert "branch copilot/current" in message.reply_text.await_args_list[0].args[0]
@@ -448,6 +450,7 @@ def test_copilot_worker_runs_task_and_releases_project_lock(tmp_path):
         session_id=None,
         clarifications=(),
         remaining_questions=7,
+        agent=None,
     )
 
 
@@ -500,6 +503,58 @@ def test_alter_command_prepares_and_runs_task_for_active_project(tmp_path):
     )
     assert "O Copilot está trabalhando." in message.reply_text.await_args_list[1].args[0]
     assert f"Tarefa {task.task_id} concluída" in message.reply_text.await_args_list[2].args[0]
+
+
+def test_agent_shortcut_runs_task_with_agent_and_bare_shortcut_selects_it(tmp_path):
+    from telegram_copilot_bot.bot import agent_shortcut_message
+
+    state = ProjectState(tmp_path / "state.sqlite3")
+    project = Project("backend", "Carmelo", "https://github.com/MFeijo96/Carmelo")
+    tasks = []
+
+    def create_task(coroutine, update):
+        task = asyncio.create_task(coroutine)
+        tasks.append(task)
+        return task
+
+    run_task = AsyncMock(return_value=CopilotResult("Alteração concluída.", False))
+    application = SimpleNamespace(
+        bot_data={
+            "projects": ProjectCatalog([project]),
+            "project_state": state,
+            "git_service": SimpleNamespace(
+                save_task_snapshot=Mock(return_value="fp"),
+                task_fingerprint=Mock(return_value="fp"),
+                status=Mock(return_value=RepositoryStatus("copilot/ui", ())),
+                workspace_path=Mock(return_value=tmp_path / "workspace"),
+            ),
+            "copilot_service": SimpleNamespace(run_task=run_task),
+            "project_locks": {},
+        },
+        create_task=create_task,
+    )
+    context = SimpleNamespace(application=application, args=[])
+    user = SimpleNamespace(id=1234)
+
+    def send(text):
+        message = SimpleNamespace(reply_text=AsyncMock(), text=text)
+        update = SimpleNamespace(effective_user=user, effective_message=message)
+
+        async def execute():
+            await agent_shortcut_message(update, context)
+            await asyncio.gather(*tasks)
+
+        asyncio.run(execute())
+        return message
+
+    send("/agent_ui_ux Ajustar o card")
+    assert run_task.await_args.kwargs["agent"] == "ui-ux"
+    assert state.get_latest_task(1234, "backend").agent == "ui-ux"
+    assert state.get_agent(1234) is None
+
+    message = send("/agent_ui_ux")
+    assert state.get_agent(1234) == "ui-ux"
+    assert "ui-ux" in message.reply_text.await_args.args[0]
 
 
 def test_test_command_saves_success_and_fingerprint(tmp_path):

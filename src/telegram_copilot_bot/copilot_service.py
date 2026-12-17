@@ -74,6 +74,7 @@ class CopilotService:
         session_id: str | None = None,
         clarifications: Sequence[Clarification] = (),
         remaining_questions: int = 0,
+        agent: str | None = None,
     ) -> CopilotResult:
         limits = (
             "Limites desta execução:\n"
@@ -135,6 +136,7 @@ class CopilotService:
             model_id,
             allow_write=True,
             session_id=session_id,
+            agent=agent,
         )
         summary, question = parse_question(result.output)
         return CopilotResult(summary, result.truncated, question)
@@ -145,6 +147,7 @@ class CopilotService:
         question: str,
         model_id: str,
         branch_name: str,
+        agent: str | None = None,
     ) -> CopilotResult:
         prompt = (
             "Responda à pergunta abaixo sobre este repositório, usando somente o conteúdo do "
@@ -158,7 +161,9 @@ class CopilotService:
             f"Branch ativa: {branch_name}\n"
             f"Pergunta:\n{question}"
         )
-        return await self._run_prompt(workspace, prompt, model_id, allow_write=False)
+        return await self._run_prompt(
+            workspace, prompt, model_id, allow_write=False, agent=agent
+        )
 
     async def generate_commit_message(
         self, workspace: Path, model_id: str, changed_paths: Sequence[str]
@@ -184,6 +189,7 @@ class CopilotService:
         *,
         allow_write: bool,
         session_id: str | None = None,
+        agent: str | None = None,
     ) -> CopilotResult:
         if not workspace.is_dir():
             raise CopilotExecutionError("O checkout do projeto não está disponível.")
@@ -208,6 +214,8 @@ class CopilotService:
         ]
         if session_id is not None:
             arguments.append(f"--session-id={session_id}")
+        if agent is not None:
+            arguments.append(f"--agent={agent}")
         if allow_write:
             arguments.extend(
                 [

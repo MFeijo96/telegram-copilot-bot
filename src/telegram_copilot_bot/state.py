@@ -27,6 +27,7 @@ class PendingTask:
     clarifications: tuple[Clarification, ...] = ()
     telegram_user_id: int | None = None
     cancellation_fingerprint: str | None = None
+    agent: str | None = None
 
 
 TASK_STATUSES = {
@@ -42,17 +43,19 @@ _TASK_COLUMNS = """
     task_id, project_alias, request_text, branch_name, status,
     validation_status, pr_status, validation_fingerprint, copilot_session_id,
     pending_question, question_message_id, awaiting_fingerprint, clarifications,
-    telegram_user_id, cancellation_fingerprint
+    telegram_user_id, cancellation_fingerprint, agent
 """
 
 
 def _task_from_row(row) -> PendingTask:
-    (*leading, raw_clarifications, telegram_user_id, cancellation_fingerprint) = row
+    (*leading, raw_clarifications, telegram_user_id, cancellation_fingerprint, agent) = row
     clarifications = tuple(
         Clarification(str(item["question"]), str(item["answer"]))
         for item in json.loads(raw_clarifications or "[]")
     )
-    return PendingTask(*leading, clarifications, telegram_user_id, cancellation_fingerprint)
+    return PendingTask(
+        *leading, clarifications, telegram_user_id, cancellation_fingerprint, agent
+    )
 
 
 class ProjectState:
@@ -92,6 +95,14 @@ class ProjectState:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_preferences (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    agent TEXT NOT NULL
+                )
+                """
+            )
             task_columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(pending_tasks)")
             }
@@ -125,6 +136,7 @@ class ProjectState:
                 "cancellation_fingerprint": (
                     "ALTER TABLE pending_tasks ADD COLUMN cancellation_fingerprint TEXT"
                 ),
+                "agent": "ALTER TABLE pending_tasks ADD COLUMN agent TEXT",
             }
             for column, statement in migrations.items():
                 if column not in task_columns:
@@ -158,14 +170,15 @@ class ProjectState:
         request_text: str,
         branch_name: str,
         copilot_session_id: str | None = None,
+        agent: str | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO pending_tasks
                     (task_id, telegram_user_id, project_alias, request_text, branch_name,
-                     copilot_session_id)
-                VALUES (?, ?, ?, ?, ?, ?)
+                     copilot_session_id, agent)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -174,6 +187,7 @@ class ProjectState:
                     request_text,
                     branch_name,
                     copilot_session_id,
+                    agent,
                 ),
             )
 
@@ -456,6 +470,32 @@ class ProjectState:
                 DO UPDATE SET model_id = excluded.model_id
                 """,
                 (telegram_user_id, model_id),
+            )
+
+    def get_agent(self, telegram_user_id: int) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT agent FROM agent_preferences WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_agent(self, telegram_user_id: int, agent: str | None) -> None:
+        with self._connect() as connection:
+            if agent is None:
+                connection.execute(
+                    "DELETE FROM agent_preferences WHERE telegram_user_id = ?",
+                    (telegram_user_id,),
+                )
+                return
+            connection.execute(
+                """
+                INSERT INTO agent_preferences (telegram_user_id, agent)
+                VALUES (?, ?)
+                ON CONFLICT(telegram_user_id)
+                DO UPDATE SET agent = excluded.agent
+                """,
+                (telegram_user_id, agent),
             )
 
     def _connect(self) -> sqlite3.Connection:

@@ -41,6 +41,10 @@ DEFAULT_PROJECT_ALIAS = "backend"
 MAX_TELEGRAM_MESSAGE_LENGTH = 3900
 MAX_CLARIFICATION_ROUNDS = 7
 MAX_ANSWER_LENGTH = 2000
+AGENT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+AGENT_SHORTCUT_PATTERN = re.compile(
+    r"^/agent_([A-Za-z0-9][A-Za-z0-9_]{0,63})(?:@\w+)?(?:\s+(.*))?$", re.DOTALL
+)
 CANCELLABLE_TASK_STATUSES = {"awaiting_input", "failed", "interrupted", "completed"}
 BOT_COMMANDS = [
     BotCommand("start", "Iniciar o bot"),
@@ -49,6 +53,8 @@ BOT_COMMANDS = [
     BotCommand("projeto", "Listar ou selecionar um projeto"),
     BotCommand("ask", "Perguntar sobre a branch atual"),
     BotCommand("alterar", "Solicitar uma alteração"),
+    BotCommand("agent", "Consultar ou selecionar o agente Copilot"),
+    BotCommand("agent_ui_ux", "Alterar com o agente ui-ux"),
     BotCommand("branch_create", "Criar branch a partir da base"),
     BotCommand("branch_switch", "Trocar de branch local"),
     BotCommand("delete_all_branches", "Excluir branches locais integradas"),
@@ -101,6 +107,10 @@ def build_application(
     application.add_handler(CommandHandler("projeto", project_command))
     application.add_handler(CommandHandler("ask", ask_command))
     application.add_handler(CommandHandler("alterar", alter_command))
+    application.add_handler(CommandHandler("agent", agent_command))
+    application.add_handler(
+        MessageHandler(filters.Regex(AGENT_SHORTCUT_PATTERN), agent_shortcut_message)
+    )
     application.add_handler(CommandHandler("branch_create", branch_create_command))
     application.add_handler(CommandHandler("branch_switch", branch_switch_command))
     application.add_handler(CommandHandler("delete_all_branches", delete_all_branches_command))
@@ -218,6 +228,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "/branch_switch <nome> — trocar de branch local\n"
             "/delete_all_branches — excluir branches locais já integradas, com confirmação\n"
             "/alterar <tarefa> — alterar a branch atual, exceto a base\n"
+            "/agent [<nome>|off] — consultar, selecionar ou remover o agente usado em /ask e /alterar\n"
+            "/agent_<nome> <tarefa> — executar /alterar com esse agente; "
+            "_ vira - no nome (ex.: /agent_ui_ux). Sem texto, seleciona o agente\n"
             "/commit — criar commit local das alterações\n"
             "/cancelar — desfazer a última tarefa, preservando alterações anteriores\n"
             "/diff — consultar as alterações locais\n"
@@ -379,6 +392,7 @@ async def ask_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 question,
                 model_id,
                 project_lock,
+                state.get_agent(user.id),
             ),
             update=update,
         )
@@ -403,6 +417,7 @@ async def _run_copilot_question(
     question: str,
     model_id: str,
     project_lock: asyncio.Lock,
+    agent: str | None = None,
 ) -> None:
     git_service: GitService = context.application.bot_data["git_service"]
     copilot_service: CopilotService = context.application.bot_data["copilot_service"]
@@ -417,6 +432,7 @@ async def _run_copilot_question(
             question,
             model_id,
             branch_name,
+            agent=agent,
         )
         repository_status = await asyncio.to_thread(git_service.status, project)
         if repository_status.branch != branch_name:
@@ -1063,6 +1079,68 @@ async def _run_commit(context, message, project, branch, paths, fingerprint, mod
 
 
 async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _start_alter(update, context, " ".join(context.args).strip(), None)
+
+
+async def agent_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None:
+        return
+
+    state: ProjectState = context.application.bot_data["project_state"]
+    if not context.args:
+        current = state.get_agent(user.id)
+        await message.reply_text(
+            f"Agente atual: {current}" if current else "Nenhum agente selecionado (padrão do Copilot)."
+        )
+        return
+    if len(context.args) != 1:
+        await message.reply_text("Uso: /agent [<nome>|off]")
+        return
+    await _select_agent(message, state, user.id, context.args[0])
+
+
+async def agent_shortcut_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None or not message.text:
+        return
+
+    match = AGENT_SHORTCUT_PATTERN.match(message.text)
+    if match is None:
+        return
+    agent = match.group(1).replace("_", "-")
+    request_text = (match.group(2) or "").strip()
+    if not request_text:
+        state: ProjectState = context.application.bot_data["project_state"]
+        await _select_agent(message, state, user.id, agent)
+        return
+    await _start_alter(update, context, request_text, agent)
+
+
+async def _select_agent(message, state: ProjectState, user_id: int, name: str) -> None:
+    if name.lower() in {"off", "nenhum", "padrao", "padrão"}:
+        state.set_agent(user_id, None)
+        await message.reply_text("Agente removido. O Copilot usará o agente padrão.")
+        return
+    if not AGENT_NAME_PATTERN.fullmatch(name):
+        await message.reply_text("O nome do agente está vazio ou inválido.")
+        return
+    state.set_agent(user_id, name)
+    await message.reply_text(
+        f"Agente selecionado: {name}. Ele será usado em /ask e /alterar. "
+        "Use /agent off para remover."
+    )
+    logger.info("Selected Copilot agent %s", name)
+
+
+async def _start_alter(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    request_text: str,
+    agent_override: str | None,
+) -> None:
     user = update.effective_user
     message = update.effective_message
     if user is None or message is None:
@@ -1070,7 +1148,6 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     await _acknowledge_command(message, "alterar")
 
-    request_text = " ".join(context.args).strip()
     if not request_text:
         await message.reply_text("Uso: /alterar <descreva a alteração desejada>")
         return
@@ -1121,6 +1198,7 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
 
         session_id = str(uuid4())
+        agent = agent_override or state.get_agent(user.id)
         try:
             state.add_pending_task(
                 task_id,
@@ -1129,6 +1207,7 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 request_text,
                 branch_name,
                 session_id,
+                agent,
             )
             state.set_cancellation_fingerprint(task_id, fingerprint)
         except sqlite3.Error:
@@ -1146,6 +1225,7 @@ async def alter_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             copilot_session_id=session_id,
             telegram_user_id=user.id,
             cancellation_fingerprint=fingerprint,
+            agent=agent,
         )
         model_id = state.get_model(user.id)
         try:
@@ -1217,6 +1297,7 @@ async def _run_copilot_task(
             session_id=task.copilot_session_id,
             clarifications=task.clarifications,
             remaining_questions=MAX_CLARIFICATION_ROUNDS - len(task.clarifications),
+            agent=task.agent,
         )
         repository_status = await asyncio.to_thread(git_service.status, project)
         if repository_status.branch != task.branch_name:
