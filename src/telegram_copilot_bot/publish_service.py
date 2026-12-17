@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -74,7 +75,7 @@ class BotPublishService:
         if not self.update_script.is_file():
             raise BotPublishError("O script local de reinicialização não foi encontrado.")
 
-        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+        powershell = self._find_powershell()
         if powershell is None:
             raise BotPublishError("O PowerShell não está disponível nesta máquina.")
 
@@ -112,6 +113,20 @@ class BotPublishService:
             raise BotPublishError(
                 "Não foi possível iniciar o processo de publicação no Windows."
             ) from exc
+
+    @staticmethod
+    def _find_powershell() -> str | None:
+        found = (
+            shutil.which("powershell.exe")
+            or shutil.which("powershell")
+            or shutil.which("pwsh.exe")
+            or shutil.which("pwsh")
+        )
+        if found:
+            return found
+        system_root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+        fallback = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        return str(fallback) if fallback.is_file() else None
 
     def _git(self, *arguments: str) -> str:
         result = self._run_git(*arguments)
